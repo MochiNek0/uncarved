@@ -16,9 +16,11 @@ import { recall, sentTexts } from "../recall.ts";
 import { sizeText, splitFiles, startUpload, withFiles, type SendFile, type Upload } from "../uploads.ts";
 import { touch } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
-import type { SessionState } from "../store.ts";
+import { reuse } from "../steps.ts";
+import { overlayDialog, type SessionState } from "../store.ts";
 import { I } from "./icons.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
+import { viewing } from "./Viewer.tsx";
 import { Txt } from "./Txt.tsx";
 import { viewImage } from "./Viewer.tsx";
 
@@ -108,6 +110,8 @@ export function relative(path: string, cwd: string | undefined): string {
 }
 
 type Pick ={ label: string; hint?: string; insert: string; run?: boolean; more?: boolean };
+/** 每打一个字列表都重新算：还在的行留着，不整列重画 */
+const samePicks = (prev: Pick[], next: Pick[]) => reuse(prev, next, (p) => p.label, (a, b) => a.hint === b.hint && a.insert === b.insert && a.run === b.run && a.more === b.more);
 
 export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const [text, setText] = createSignal("");
@@ -238,20 +242,23 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
 
   // ---------- "/" 命令 ----------
   const commandQuery = () => /^\/(\S*)$/.exec(text())?.[1];
-  const commandPicks = createMemo<Pick[]>(() => {
+  const commandPicks = createMemo<Pick[]>((prev) => {
     const q = commandQuery()?.toLowerCase();
     if (q === undefined) return [];
     const hidden = slots.hiddenCommands();
     const all = (w()?.commands ?? []).filter((c) => !hidden.has(c.name));
     const starts = all.filter((c) => c.name.toLowerCase().startsWith(q));
     const contains = all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q));
-    return [...starts, ...contains].slice(0, SHOWN).map((c) => ({
-      label: `/${c.name}${c.args ? ` ${c.args}` : ""}`,
-      hint: c.description && hostText(c.description),
-      insert: `/${c.name}${c.args ? " " : ""}`,
-      run: !c.args,
-    }));
-  });
+    return samePicks(
+      prev,
+      [...starts, ...contains].slice(0, SHOWN).map((c) => ({
+        label: `/${c.name}${c.args ? ` ${c.args}` : ""}`,
+        hint: c.description && hostText(c.description),
+        insert: `/${c.name}${c.args ? " " : ""}`,
+        run: !c.args,
+      })),
+    );
+  }, []);
 
   // ---------- 补全（"@" 文件等） ----------
   const triggers = () => (w()?.completions ?? []).map((c) => c.trigger);
@@ -273,12 +280,12 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
       });
     }),
   );
-  const mentionPicks = createMemo<Pick[]>(() => {
+  const mentionPicks = createMemo<Pick[]>((prev) => {
     const m = mention();
     const c = cands();
     if (!m || !c || !c.key.startsWith(`${ws()}\u0000${m.trigger}\u0000`)) return [];
-    return rank(c.list, m.query.replaceAll("\\", "/"), SHOWN).map((p) => ({ label: p, insert: p, more: p.endsWith("/") }));
-  });
+    return samePicks(prev, rank(c.list, m.query.replaceAll("\\", "/"), SHOWN).map((p) => ({ label: p, insert: p, more: p.endsWith("/") })));
+  }, []);
   const completionHint = () => {
     const m = mention();
     const hint = m && w()?.completions?.find((c) => c.trigger === m.trigger)?.hint;
@@ -387,8 +394,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   // 拖进窗口：图片当附件，别的文件插入 "@路径"
   if (props.files?.onDrop) {
     const off = props.files.onDrop((paths) => {
-      // 设置、插件的页盖着：看不见这个输入框，不往里塞
-      if (props.app.state.settings || props.app.state.page) return;
+      // 设置、插件的页、对话框、看图盖着：看不见这个输入框，不往里塞
+      if (props.app.state.settings || props.app.state.page || overlayDialog(props.app.state) || viewing()) return;
       void readPaths(paths.filter((p) => IMAGE.test(p)));
       const others = paths.filter((p) => !IMAGE.test(p));
       if (!others.length) return;

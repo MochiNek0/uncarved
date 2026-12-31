@@ -132,11 +132,12 @@ export function linkPath(cwd: string, path: string): string | undefined {
 export const absolute = (path: string) => /^(?:\/|[a-z]:\/)/i.test(path);
 
 /** fileExists 读过的文件夹：每个文件夹记 5 s，一轮里新建的文件过一会儿也认得出 */
-const dirs = new Map<string, { at: number; names: Promise<Set<string> | "unknown"> }>();
+const dirs = new Map<string, { at: number; names: Promise<Set<string> | "unknown">; was?: Set<string> | undefined }>();
 
 /**
  * 工作区里有没有这个文件（rel 是相对路径）：列它所在的文件夹看有没有这个名字（有盘符的不分大小写）。
- * 文件夹不在、读不了算没有；文件夹太大没列全时说不准，算有
+ * 文件夹不在、读不了算没有；文件夹太大没列全时说不准，算有。
+ * 过了 5 s 重新列的时候，上回就有的先算有：等列完再说的话，画着的链接每 5 s 会变回普通的字闪一下
  */
 export function fileExists(host: Pick<PanelHost, "listDir">, cwd: string, rel: string, now = Date.now()): Promise<boolean> {
   const win = /^[a-z]:/i.test(cwd);
@@ -147,8 +148,9 @@ export function fileExists(host: Pick<PanelHost, "listDir">, cwd: string, rel: s
   const key = `${cwd}\n${fold(dir)}`;
   let c = dirs.get(key);
   if (!c || now - c.at > 5000) {
-    c = {
+    const mine: NonNullable<typeof c> = {
       at: now,
+      was: c?.was,
       names: host.listDir(cwd, dir, false).then(
         (r) => (r.more ? "unknown" : new Set(r.entries.filter((e) => !e.dir).map((e) => fold(e.name)))),
         () => new Set<string>(),
@@ -156,9 +158,12 @@ export function fileExists(host: Pick<PanelHost, "listDir">, cwd: string, rel: s
     };
     // 过期的扔掉：不然看过的文件夹越攒越多
     for (const [k, d] of dirs) if (now - d.at > 5000) dirs.delete(k);
-    dirs.set(key, c);
+    dirs.set(key, (c = mine));
+    void mine.names.then((n) => (mine.was = n === "unknown" ? undefined : n));
   }
-  return c.names.then((n) => n === "unknown" || n.has(fold(rel.slice(i + 1))));
+  const name = fold(rel.slice(i + 1));
+  if (c.was?.has(name)) return Promise.resolve(true);
+  return c.names.then((n) => n === "unknown" || n.has(name));
 }
 
 let next = 0;

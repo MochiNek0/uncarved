@@ -21,7 +21,7 @@ import MarkdownIt from "markdown-it";
 import cjkFriendly from "markdown-it-cjk-friendly";
 import type { StateBlock, StateInline } from "markdown-it";
 import { createSignal, untrack } from "solid-js";
-import { messages } from "./i18n.ts";
+import { locale, messages } from "./i18n.ts";
 
 const m = messages({ copy: "Copy", wrap: "Wrap long lines", noWrap: "Don't wrap long lines" }, { copy: "复制", wrap: "长行换行", noWrap: "长行不换行" });
 
@@ -376,7 +376,30 @@ function create(html: boolean) {
 const md = create(false);
 const mdFile = create(true);
 
-export const renderMarkdown = (text: string) => md.render(text, {});
+/** 渲染过的留着，加起来最多这么多个字符：在两个长对话之间来回切时不用全部重新解析、高亮 */
+const RENDERED_MAX = 4_000_000;
+const rendered = new Map<string, string>();
+let renderedSize = 0;
+
+export function renderMarkdown(text: string): string {
+  // 代码块上的按钮带着界面语言的提示（不跟踪语言，见 fence）
+  const key = `${untrack(locale)}\n${text}`;
+  let html = rendered.get(key);
+  if (html !== undefined) rendered.delete(key);
+  else {
+    html = md.render(text, {});
+    // 公式的引擎还没加载好（或加载失败）：是占位的，之后要重新渲染
+    if (!temml && /class="math-(?:pending|error)"/.test(html)) return html;
+    renderedSize += key.length + html.length;
+  }
+  rendered.set(key, html);
+  for (const [k, v] of rendered) {
+    if (renderedSize <= RENDERED_MAX) break;
+    rendered.delete(k);
+    renderedSize -= k.length + v.length;
+  }
+  return html;
+}
 
 /**
  * 代码块上的按钮（fence 规则画的）：复制代码原文，按钮变成对勾一会儿；换行开关切这一块换不换行。

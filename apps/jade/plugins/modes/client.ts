@@ -59,12 +59,26 @@ interface ModesState {
   modes: { name: string; description: string }[];
 }
 
+/** 重画以后，变了的开关、单选从原来的样子滑过去：元素是新的，不这样过渡放不出来 */
+function redrawMoving(root: HTMLElement, draw: () => void): void {
+  const all = () => [...root.querySelectorAll<HTMLElement>('[role="switch"], [role="radio"]')];
+  const before = all().map((el) => el.getAttribute("aria-checked"));
+  draw();
+  const now = all();
+  if (now.length !== before.length) return;
+  const moved = now.filter((el, i) => el.getAttribute("aria-checked") !== before[i]);
+  for (const el of moved) el.classList.toggle("on");
+  if (moved.length) void root.offsetWidth;
+  for (const el of moved) el.classList.toggle("on");
+}
+
 function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
   let data: ModesState | undefined;
   let failed: string | undefined;
   let busy = false;
   let disposed = false;
   let loadSeq = 0;
+  let drawnLocale = "";
 
   const load = () => {
     const mine = ++loadSeq;
@@ -72,9 +86,11 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
       .call<ModesState>("modes@1", "state")
       .then((s) => {
         if (disposed || mine !== loadSeq) return;
+        const same = !failed && drawnLocale === ctx.locale && JSON.stringify(s) === JSON.stringify(data);
         failed = undefined;
         data = s;
-        draw();
+        // 刚选的又从 jade 通知回来一遍：没变就不重画，单选的过渡不断
+        if (!same) draw();
       })
       .catch((e: unknown) => {
         if (disposed || mine !== loadSeq) return;
@@ -91,7 +107,7 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
       await ctx.call("modes@1", "set", [name]);
       if (disposed || mine !== loadSeq) return;
       if (data) data = { ...data, current: name };
-      draw();
+      redrawMoving(root, draw);
     } catch (e) {
       if (!disposed && mine === loadSeq) ctx.toast(errMsg(e), "error");
     } finally {
@@ -100,6 +116,7 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
   };
 
   const draw = () => {
+    drawnLocale = ctx.locale;
     root.textContent = "";
     const m = msg(ctx.locale);
 

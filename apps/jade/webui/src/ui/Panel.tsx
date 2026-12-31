@@ -53,6 +53,13 @@ const m = messages(
 );
 
 let shellList: Promise<{ id: string; label: string }[]> | undefined;
+/** 有哪些 shell；窗口空下来时先问好（Shell.tsx）：第一次打开右栏时"终端"不晚出来、把上面的往上顶 */
+export const shellsOf = (h: Pick<PanelHost, "shells">): Promise<{ id: string; label: string }[]> =>
+  // 失败了不记着：下回打开右栏再问一遍，不然到重开窗口前一直没有终端
+  (shellList ??= h.shells().catch(() => {
+    shellList = undefined;
+    return [];
+  }));
 
 /**
  * @param props.shown 开着：关着时滑到窗口右边外面（还挂着，终端不断），拿不到焦点
@@ -79,12 +86,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
   const openable = () => slots.openablePanels();
   const [shellsRes] = createResource(
     () => props.host,
-    // 失败了不记着：下回打开右栏再问一遍，不然到重开窗口前一直没有终端
-    (h) =>
-      (shellList ??= h.shells().catch(() => {
-        shellList = undefined;
-        return [];
-      })),
+    shellsOf,
   );
   /** 不挂起右栏外面的 Suspense（见 settled） */
   const shells = () => settled(shellsRes);

@@ -7,7 +7,7 @@
 import { createEffect, createMemo, createSignal, For, type JSX, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago } from "../format.ts";
-import { inlineDialog, type SessionState, shownDialog, shownWorkspaces, type WorkspaceState, type Phase } from "../store.ts";
+import { emptySession, inlineDialog, type SessionState, shownDialog, shownWorkspaces, type WorkspaceState, type Phase } from "../store.ts";
 import { Composer, dropDraft, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
 import { DecideInput, DecideSelect } from "./Decide.tsx";
@@ -209,6 +209,9 @@ export interface Host {
 export type { Updates } from "../desktop-updates.ts";
 
 
+/** 界面出来这么久以后取设置、右栏的代码 */
+const PRELOAD_MS = 1500;
+
 /** 侧栏开着没有、开关它：宽窗口记在设置里，窄窗口是抽屉（不记） */
 interface Side {
   shown: () => boolean;
@@ -267,6 +270,11 @@ export function Shell(props: { app: App; host: Host }) {
   onMount(() => void desktopUpdates?.restore().finally(() => setRestored(true)));
   // 界面出来以后就把对话这一块取好：第一次点开会话不用再等
   onMount(() => void Conversation.preload());
+  // 设置、右栏也取好，等首屏忙完：第一次点开时不空一下
+  onMount(() => {
+    const timer = setTimeout(() => void Promise.all([Settings.preload(), import("./Panel.tsx").then((p) => props.host.panel && p.shellsOf(props.host.panel))]), PRELOAD_MS);
+    onCleanup(() => clearTimeout(timer));
+  });
   createEffect(() => {
     const u = desktopUpdates;
     if (!u || !restored() || !prefs.checkUpdates() || import.meta.env.DEV) return;
@@ -318,6 +326,13 @@ export function Shell(props: { app: App; host: Host }) {
   const page = createMemo(() => (st.page ? slots.page(st.page, "sidebar") : undefined));
   /** 没有会话开着时中间显示的工作区：选中的；没选时是方块图 */
   const stage = () => (st.selected ? st.workspaces[st.selected] : undefined);
+  /** 选中了工作区、没有打开的会话：直接打字就在这里开一个新的。当成一个空会话画；发出去的第一条先画在里面，会话开好了接着是它 */
+  const fresh = createMemo<SessionState | undefined>(() => {
+    const w = stage();
+    if (session() || !w || st.setup || w.process === "failed") return undefined;
+    return { ...emptySession(`ws:${st.selected!}`, st.selected!), sending: w.sending };
+  });
+  const here = () => session() ?? fresh();
   // 侧栏、对话、右栏怎么摆（panel.ts 的 panelLayout，照 deepseek-harness）：看窗口宽、用户的侧栏设置、右栏开没开。
   // 三个并排放不下时侧栏让出来，当抽屉用（sideDrawer），用户的设置不动
   const [winW, setWinW] = createSignal(window.innerWidth);
@@ -465,57 +480,49 @@ export function Shell(props: { app: App; host: Host }) {
             </Show>
             {/* 盖着时藏起来不拆：回来时不用把整个对话、输入框重画一遍 */}
             <div class={`chat ${page() ? "covered" : ""}`}>
-            <Show
-              when={session()}
-              fallback={
-                <>
-                  <TopBar side={side} changes={changes} />
-                  {/* 找不到 jade：先装上它 */}
+              <Show when={session()} fallback={<TopBar side={side} changes={changes} />}>
+                {(s) => <Header app={a} s={s()} side={side} changes={changes} />}
+              </Show>
+              <Show
+                when={here()}
+                fallback={
+                  // 找不到 jade：先装上它
                   <Show when={!st.setup} fallback={<Setup app={a} setup={st.setup!} {...(props.host.openUrl ? { openUrl: props.host.openUrl } : {})} />}>
                     <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
-                      {(w) => (
-                        <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
-                          <Empty app={a} w={w()} files={props.host.files} />
-                        </Show>
-                      )}
+                      {(w) => <Failure app={a} ws={st.selected!} w={w()} />}
                     </Show>
                   </Show>
-                </>
-              }
-            >
-              {(s) => (
-                <>
-                  <Header app={a} s={s()} side={side} changes={changes} />
-                  {/* 刚开的空会话：和没开会话时一样，问句和输入框在中间，不是一大片空白 */}
-                  <Show
-                    when={blank(s())}
-                    fallback={
-                      <>
-                        {/* 占着对话的位置：不然下面的输入框先跳到上面再跳回来 */}
-                        <Suspense fallback={<div class="conv-wrap" />}>
-                          <Show when={viewOf(s())} keyed fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
-                            {(v) => (
-                              <SlotMount
-                                class="session-view"
-                                plugin={v.plugin}
-                                key={`${v.plugin}:${v.id}:${s().id}`}
-                                context={() => createWebContext(a, v.plugin, s().ws, s().id)}
-                                render={(el, ctx) => v.render(el, ctx)}
-                              />
-                            )}
-                          </Show>
-                        </Suspense>
-                        <Bottom app={a} s={s()} composer={!s().watch && !viewOf(s())} files={props.host.files} />
-                      </>
-                    }
-                  >
-                    <Stage cwd={st.workspaces[s().ws]?.cwd ?? ""}>
-                      <Bottom app={a} s={s()} composer files={props.host.files} />
-                    </Stage>
-                  </Show>
-                </>
-              )}
-            </Show>
+                }
+              >
+                {(s) => (
+                  // 空白页、刚开的空会话、有了消息的对话是同一块：换来换去时输入框一直是那一个，光标、写到一半的字、插件的按钮都不重来
+                  <div class={blank(s()) ? "stage" : "talk"}>
+                    <Show when={!blank(s())} fallback={<StageHead cwd={st.workspaces[s().ws]?.cwd ?? ""} />}>
+                      {/* 占着对话的位置：不然下面的输入框先跳到上面再跳回来 */}
+                      <Suspense fallback={<div class="conv-wrap" />}>
+                        <Show when={viewOf(s())} keyed fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
+                          {(v) => (
+                            <SlotMount
+                              class="session-view"
+                              plugin={v.plugin}
+                              key={`${v.plugin}:${v.id}:${s().id}`}
+                              context={() => createWebContext(a, v.plugin, s().ws, s().id)}
+                              render={(el, ctx) => v.render(el, ctx)}
+                            />
+                          )}
+                        </Show>
+                      </Suspense>
+                    </Show>
+                    {/* jade 还在起也能打字、发送：发送会等它起好 */}
+                    <Show when={!session() && stage()?.process === "starting"}>
+                      <p class="t-dim stage-wait">
+                        <I.busy spin /> {m().starting}
+                      </p>
+                    </Show>
+                    <Bottom app={a} s={session()} composer={!s().watch && !viewOf(s())} files={props.host.files} />
+                  </div>
+                )}
+              </Show>
             </div>
             <Lost app={a} />
             <StatusBar app={a} />
@@ -544,12 +551,12 @@ export function Shell(props: { app: App; host: Host }) {
  * 对话下面的一块：平时是输入框；jade 在这个会话里问用户时（ask_user 的问题、审批、/model 的提问）换成那张卡片，
  * 输入框藏起来不卸掉，写了一半的字和附件留着。轨迹视图、旁观的会话没有输入框，但卡片照样显示在这里
  */
-function Bottom(props: { app: App; s: SessionState; composer: boolean; files?: Files }) {
+function Bottom(props: { app: App; s: SessionState | undefined; composer: boolean; files?: Files }) {
   const asking = createMemo(() => {
     // 盖着插件的页时先不画：它接整个窗口的键
     if (props.app.state.page && slots.page(props.app.state.page, "sidebar")) return undefined;
     const d = inlineDialog(props.app.state);
-    return d?.session === props.s.id ? d : undefined;
+    return d && d.session === props.s?.id ? d : undefined;
   });
   return (
     <>
@@ -802,31 +809,15 @@ function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
 
 /** 会话里还什么都没有：没在加载、没在跑、没有更早的项，看的是对话 */
 const blank = (s: SessionState) =>
-  !s.loading && !s.watch && !s.more && !s.busy && !s.live.length && !viewOf(s) && s.items.length === 0 && s.queued.length === 0;
+  !s.loading && !s.watch && !s.more && !s.busy && !s.sending && !s.live.length && !viewOf(s) && s.items.length === 0 && s.queued.length === 0;
 
-/** 照 deepseek-harness：标志、问句和输入框一起在中间 */
-function Stage(props: { cwd: string; children: JSX.Element }) {
+/** 照 deepseek-harness：标志、问句和下面的输入框一起在中间 */
+function StageHead(props: { cwd: string }) {
   return (
-    <div class="stage">
+    <>
       <img class="logo" src={mascot} alt="" />
       <p class="stage-ask">{m().ask(baseName(props.cwd))}</p>
-      {props.children}
-    </div>
-  );
-}
-
-/** 选中了工作区、没有打开的会话：直接打字就在这里开一个新的 */
-function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
-  return (
-    <Stage cwd={props.w.cwd}>
-      {/* jade 还在起也能打字、发送：发送会等它起好 */}
-      <Composer app={props.app} files={props.files} />
-      <Show when={props.w.process === "starting"}>
-        <p class="t-dim stage-wait">
-          <I.busy spin /> {m().starting}
-        </p>
-      </Show>
-    </Stage>
+    </>
   );
 }
 

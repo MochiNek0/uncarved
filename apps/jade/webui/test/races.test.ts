@@ -508,3 +508,75 @@ test("a question in another session is neither shown nor a dialog over the windo
   expect(overlayDialog(app.state)).toBeUndefined();
   app.shutdown();
 });
+
+test("a message shows before jade answers: on the blank page, then in its session, until the real one takes its place", async () => {
+  const pending: Req[] = [];
+  const j = fakeJade((r) => (["session/open", "session/submit"].includes(r.method) ? void pending.push(r) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  const sent = app.submit("hello");
+  const shown = app.state.workspaces[ws]!.sending!.item;
+  expect(shown.text).toBe("hello");
+  await until(() => pending.length === 1, "session/open");
+  pending[0]!.reply({ session: "a", messages: 0 });
+  await until(() => pending.length === 2, "session/submit");
+  expect(app.state.workspaces[ws]!.sending).toBeUndefined();
+  expect(app.state.sessions.a!.sending!.item.id).toBe(shown.id);
+  j.notify("session/phase", { session: "a", queued: [] });
+  j.notify("session/phase", { session: "a", busy: "Working", queued: [] });
+  pending[1]!.reply({ as: "sent" });
+  expect(await sent).toBe(true);
+  expect(app.state.sessions.a!.sending!.item.id).toBe(shown.id);
+  j.notify("item/add", { session: "a", item: { kind: "user", id: "u1", seq: 1, text: "hello" } });
+  await until(() => app.state.sessions.a!.items.length, "the message");
+  expect(app.state.sessions.a!.sending).toBeUndefined();
+  expect(app.state.sessions.a!.keys.u1).toBe(shown.id);
+  app.shutdown();
+});
+
+test("what was shown early goes away: not sent, queued, or the turn ended without it; commands are not shown", async () => {
+  let answer: "fail" | string = "fail";
+  const j = fakeJade((r) => {
+    if (r.method === "session/open") return { session: "a", messages: 0 };
+    if (r.method === "commands/list") return [{ name: "sh", prefix: "!" }];
+    if (r.method !== "session/submit") return {};
+    if (answer === "fail") return void r.fail("no");
+    j.notify("session/phase", { session: "a", busy: "Working", queued: [] });
+    return { as: answer };
+  });
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  await app.newSession();
+  await until(() => app.state.workspaces[app.state.selected!]!.commands, "commands");
+  const s = () => app.state.sessions.a!;
+  const idle = async () => {
+    j.notify("session/phase", { session: "a", queued: [] });
+    await until(() => !s().busy, "idle");
+  };
+  let sent = app.submit("one");
+  expect(s().sending!.item.text).toBe("one");
+  expect(await sent).toBe(false);
+  expect(s().sending).toBeUndefined();
+
+  answer = "queued";
+  sent = app.submit("two");
+  expect(s().sending).toBeDefined();
+  await sent;
+  expect(s().sending).toBeUndefined();
+  await idle();
+
+  answer = "sent";
+  await app.submit("three");
+  expect(s().sending).toBeDefined();
+  await idle();
+  expect(s().sending).toBeUndefined();
+
+  for (const text of ["/help", "!ls"]) {
+    sent = app.submit(text);
+    expect(s().sending).toBeUndefined();
+    await sent;
+    await idle();
+  }
+  app.shutdown();
+});

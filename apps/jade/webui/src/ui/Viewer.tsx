@@ -15,6 +15,8 @@ interface Shown {
 }
 
 const [shown, setShown] = createSignal<Shown>();
+/** 正在看图 */
+export const viewing = () => shown() !== undefined;
 
 /** 打开看图；src 可以是会变的（原图取到后变成原图） */
 export function viewImage(src: string | Accessor<string>, alt = "") {

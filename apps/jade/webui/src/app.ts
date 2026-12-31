@@ -14,7 +14,7 @@ import { type AskParams, type CardBlock, digest, type FileChange, type Initializ
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, finishedUnseen, isNote, keyOf, lastTurn, putPage, refreshPage, resetLive, type SettingsPage, type Toast, type Phase, viewed } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, finishedUnseen, isNote, keyOf, lastTurn, putPage, refreshPage, sendingOf, resetLive, type SettingsPage, type Toast, type Phase, viewed } from "./store.ts";
 
 const m = messages(
   {
@@ -1222,6 +1222,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   function freshSession(ws: string | undefined, sending: boolean): Promise<string | undefined> {
     if (!ws) return Promise.resolve(undefined);
     blankPage(ws);
+    // 又点了新会话：空白页是下一个会话的了，上一条在它自己的会话里
+    if (!sending && state.workspaces[ws]?.sending) update((a) => void (a.workspaces[ws]!.sending = undefined));
     const now = fresh.get(ws);
     if (now && (sending || !now.sent)) {
       now.sent ||= sending;
@@ -1256,7 +1258,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       // 等的时候用户去看了别的（别的会话、别的文件夹、方块图）：会话照样建好，不把用户拉回来
       if (state.sessions[opened.session] && !state.current && state.selected === ws && !state.page && show())
         update((a) => {
-          if (carry) a.sessions[opened.session]!.draftFrom = `ws:${ws}`;
+          const s = a.sessions[opened.session]!;
+          if (carry) s.draftFrom = `ws:${ws}`;
+          // 同一次更新里交过去：不先闪一下空会话的样子
+          const w = a.workspaces[ws];
+          if (w?.sending) {
+            s.sending ??= w.sending;
+            w.sending = undefined;
+          }
           a.current = opened.session;
         });
       return opened.session;
@@ -1458,15 +1467,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * session/submit。发到一半断线时不知道 jade 收没收到：重连后带同一个 requestId 再发，收过的 jade --web 不会再交给它。
    * 重连上的已经是另一个 jade 进程时不再发（它不记得），让用户自己看；发了 SENDS 次都断在中间也不再发
    */
-  async function send(ws: string, id: string, text: string, images: Attachment[] = []): Promise<void> {
+  async function send(ws: string, id: string, text: string, images: Attachment[] = []): Promise<string | undefined> {
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
     const params = { session: id, text, ...(images.length ? { images: images.map(({ data, mediaType }) => ({ data, mediaType })) } : {}), requestId };
     const hub = state.workspaces[ws]?.info?.hub;
     for (let n = 1; ; n++) {
       const c = conns.get(ws);
       try {
-        await request(ws, "session/submit", params);
-        return;
+        return (await request<{ as?: string } | undefined>(ws, "session/submit", params))?.as;
       } catch (e) {
         if (!(e instanceof Lost)) throw e;
         // 请求先被拒绝，之后才开始重连：等它开始，再等它完
@@ -1480,14 +1488,37 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 发一条消息（可以带图片）；还没有会话时在选中的工作区里先开一个。没发出去时返回 false（输入框留着内容）；to 收到发给了哪个会话 */
   async function submit(text: string, images: Attachment[] = [], to?: (session: string) => void): Promise<boolean> {
-    const id = state.current ?? (await freshSession(state.selected, true));
+    const at = state.current;
+    const home = at ? wsOf(at) : state.selected;
+    const shown = at && state.sessions[at]?.watch ? undefined : sendingOf(home ? state.workspaces[home] : undefined, at ? state.sessions[at] : undefined, text, images);
+    if (shown)
+      update((a) => {
+        const holder = at ? a.sessions[at] : a.workspaces[home!];
+        if (holder) holder.sending = shown;
+      });
+    /** 收起先画出来的；taken：这一轮开始了，等正式的来换 */
+    const settle = (taken: boolean) => {
+      if (!shown) return;
+      update((a) => {
+        for (const x of [...Object.values(a.workspaces), ...Object.values(a.sessions)]) {
+          if (x.sending?.item.id !== shown.item.id) continue;
+          if (taken && "busy" in x && x.busy) x.sending.taken = true;
+          else x.sending = undefined;
+        }
+      });
+    };
+    const id = at ?? (await freshSession(home, true));
     const ws = id && wsOf(id);
-    if (!id || !ws || state.sessions[id]?.watch) return false;
+    if (!id || !ws || state.sessions[id]?.watch) {
+      settle(false);
+      return false;
+    }
     to?.(id);
     try {
-      await send(ws, id, text, images);
+      settle((await send(ws, id, text, images)) === "sent");
       return true;
     } catch (e) {
+      settle(false);
       failed(e);
       return false;
     }

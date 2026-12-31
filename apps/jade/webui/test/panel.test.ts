@@ -22,6 +22,27 @@ test("文件链接只给在的文件：列所在的文件夹看有没有，有�
   expect(asked.filter((d) => d === "src")).toHaveLength(3);
 });
 
+test("文件夹过了 5 s 重新列：上回就有的文件马上算有，不等列完；新建的、删掉的列完以后认得出", async () => {
+  let names = ["a.ts"];
+  let release = () => {};
+  let slow = false;
+  const host = {
+    listDir: async () => {
+      if (slow) await new Promise<void>((r) => (release = r));
+      return { entries: names.map((name) => ({ name, dir: false })) };
+    },
+  };
+  expect(await fileExists(host, "/swr", "a.ts", 1000)).toBe(true);
+  slow = true;
+  names = ["b.ts"];
+  // 列表还没回来
+  expect(await fileExists(host, "/swr", "a.ts", 7000)).toBe(true);
+  const added = fileExists(host, "/swr", "b.ts", 7000);
+  release();
+  expect(await added).toBe(true);
+  expect(await fileExists(host, "/swr", "a.ts", 7000)).toBe(false);
+});
+
 test("对话里文件链接的路径换成工作区里的相对路径：相对的从工作区算，绝对的要在工作区里（有盘符的不分大小写）", () => {
   expect(relPath("C:\\work\\repo", "src/app.ts")).toBe("src/app.ts");
   expect(relPath("C:\\work\\repo", "./src\\app.ts")).toBe("src/app.ts");

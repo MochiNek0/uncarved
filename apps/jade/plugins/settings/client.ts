@@ -67,6 +67,19 @@ function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** 重画以后，变了的开关、单选从原来的样子滑过去：元素是新的，不这样过渡放不出来 */
+function redrawMoving(root: HTMLElement, draw: () => void): void {
+  const all = () => [...root.querySelectorAll<HTMLElement>('[role="switch"], [role="radio"]')];
+  const before = all().map((el) => el.getAttribute("aria-checked"));
+  draw();
+  const now = all();
+  if (now.length !== before.length) return;
+  const moved = now.filter((el, i) => el.getAttribute("aria-checked") !== before[i]);
+  for (const el of moved) el.classList.toggle("on");
+  if (moved.length) void root.offsetWidth;
+  for (const el of moved) el.classList.toggle("on");
+}
+
 /** 简单的弹出菜单，点击外面或按 Esc 关闭 */
 function createChoiceMenu(
   field: Extract<SettingField, { kind: "choice" }>,
@@ -92,7 +105,7 @@ function createChoiceMenu(
     pop.remove();
     pop = undefined;
     btn.setAttribute("aria-expanded", "false");
-    document.removeEventListener("mousedown", onOut);
+    document.removeEventListener("pointerdown", onOut);
     document.removeEventListener("keydown", onKey, true);
   };
   const onOut = (e: MouseEvent) => {
@@ -127,13 +140,17 @@ function createChoiceMenu(
     pop = h("div", { className: "menu-pop right" }, list);
     wrap.append(pop);
     btn.setAttribute("aria-expanded", "true");
-    document.addEventListener("mousedown", onOut);
+    // pointerdown：iOS 上点在不能点的地方没有 mousedown（同宿主的菜单）
+    document.addEventListener("pointerdown", onOut);
     document.addEventListener("keydown", onKey, true);
   });
 
   wrap.append(btn);
   return wrap;
 }
+
+/** 改一项这么久还没好，才把整张卡画成在忙 */
+const BUSY_MS = 200;
 
 function renderPluginCard(
   plugin: PluginSettingEntry,
@@ -185,7 +202,8 @@ function renderPluginCard(
   const setVal = async (key: string, value: boolean | string) => {
     if (busyKey) return;
     busyKey = key;
-    draw();
+    // 多半十几毫秒就好：整张卡先灰一下再亮看着在闪，久了才画成在忙。文本框马上不能改（见下面 input）
+    const slow = typeof value === "string" && drafts.has(key) ? void draw() : setTimeout(draw, BUSY_MS);
     try {
       const r = await ctx.call<SettingActionResult>("settings@1", "set", [id, key, value]);
       if (disposed) return;
@@ -195,9 +213,10 @@ function renderPluginCard(
       if (disposed) return;
       error = errMsg(e);
     } finally {
+      clearTimeout(slow);
       if (!disposed) {
         busyKey = undefined;
-        draw();
+        redrawMoving(card, draw);
       }
     }
   };

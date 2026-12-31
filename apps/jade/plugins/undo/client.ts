@@ -55,6 +55,12 @@ type Got = { file?: TurnDiffFile; error?: string };
 /** 取过的 diff：会话\0轮\0文件 → 结果（最多缓存 50 条，避免长时间使用占满内存） */
 const MAX_CACHE = 50;
 const cache = new Map<string, Promise<Got>>();
+/** 取到了的，马上能画：看过的文件切回来不先闪一下"正在加载" */
+const settled = new WeakMap<Promise<Got>, Got>();
+/** 这么久还没取到才写"正在加载" */
+const LOADING_MS = 150;
+/** 文件列表滚到哪了（会话\0轮）：换文件时整个 tab 重新挂载，列表不跳回顶上 */
+let listAt: { key: string; top: number } | undefined;
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, ...children: (Node | string | undefined | false)[]): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
@@ -96,10 +102,14 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
   const bar = h("div", "review-bar");
   const body = h("div", "review-body");
   root.append(files, bar, body);
+  const listKey = `${session}\0${turn}`;
+  if (listAt?.key === listKey) files.scrollTop = listAt.top;
+  files.addEventListener("scroll", () => (listAt = { key: listKey, top: files.scrollTop }));
 
   let got: Got | undefined;
   let slow = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let loadingTimer: ReturnType<typeof setTimeout> | undefined;
   const retry = () => {
     const b = h("button", "small", m().retry);
     b.addEventListener("click", () => load(true));
@@ -176,11 +186,16 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
       cache.set(key, mine);
       while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
       // 出错的不记着：下次再取
-      void mine.then((g) => g.error && cache.get(key) === mine && cache.delete(key));
+      void mine.then((g) => {
+        settled.set(mine, g);
+        if (g.error && cache.get(key) === mine) cache.delete(key);
+      });
     }
-    got = undefined;
     slow = false;
     clearTimeout(timer);
+    clearTimeout(loadingTimer);
+    got = settled.get(pending);
+    if (got) return drawBody();
     timer = setTimeout(() => {
       slow = true;
       drawBody();
@@ -190,10 +205,13 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
       // 重试过了：旧的那次出错不算，取到了照样用
       if (disposed || got?.file || (g.error && cache.has(key) && cache.get(key) !== current)) return;
       clearTimeout(timer);
+      clearTimeout(loadingTimer);
       got = g;
       drawBody();
     });
-    drawBody();
+    // 点了重试：马上有反应
+    if (again) drawBody();
+    else loadingTimer = setTimeout(drawBody, LOADING_MS);
   };
 
   let lastLocale = ctx.locale;
@@ -209,6 +227,7 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
   return () => {
     disposed = true;
     clearTimeout(timer);
+    clearTimeout(loadingTimer);
     unmountDiff?.();
     unsub();
   };

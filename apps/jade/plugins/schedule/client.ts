@@ -11,6 +11,8 @@ import { defaultWhen, type Freq, fromCron, onceAt, toCron, type When } from "./w
 
 /** 开着这页时多久重新取一次：到点的任务会推进下一次、记下上次 */
 const REFRESH_MS = 30_000;
+/** 预览改了以后这么久还没算好，把旧的变淡 */
+const STALE_MS = 800;
 const DAYS_EN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const DAYS_ZH = ["日", "一", "二", "三", "四", "五", "六"];
 /** 每周的日子按周一在前排 */
@@ -237,8 +239,11 @@ function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** 上回取到的任务：再打开这一页先画它，不闪一下"加载中" */
+let lastTasks: ScheduledTask[] | undefined;
+
 function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
-  let tasks: ScheduledTask[] | undefined;
+  let tasks = lastTasks;
   let failed: string | undefined;
   let editing: string | undefined;
   let confirmingId: string | undefined;
@@ -258,7 +263,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       (list) => {
         if (disposed || mine !== loadSeq) return;
         failed = undefined;
-        tasks = list;
+        tasks = lastTasks = list;
         // 正在编辑时不重建整页，避免打断输入焦点
         if (!editing) draw();
       },
@@ -273,7 +278,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
   const saved = (t: ScheduledTask | undefined, id?: string) => {
     ++loadSeq;
     const rest = (tasks ?? []).filter((x) => x.id !== (t?.id ?? id));
-    tasks = t ? [...rest, t] : rest;
+    tasks = lastTasks = t ? [...rest, t] : rest;
   };
 
   const groups = (): { cwd: string; list: ScheduledTask[] }[] => {
@@ -446,31 +451,43 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       }
     };
 
+    /** 现在画着的预览 */
+    let shown: HTMLElement[] | undefined;
+    let staleTimer: ReturnType<typeof setTimeout> | undefined;
+    const fresh = () => {
+      clearTimeout(staleTimer);
+      upcomingBox.classList.remove("stale");
+    };
     const schedulePreview = () => {
       clearTimeout(previewTimer);
       const mine = ++previewSeq;
       const c = computeCron();
       upcomingBox.textContent = "";
       if ("error" in c) {
+        fresh();
+        shown = undefined;
         upcomingBox.append(h("span", { className: "t-error", text: c.error }));
         return;
       }
-      upcomingBox.append(h("span", { className: "t-dim", text: m.upcoming }), h("span", { className: "t-dim", text: m.checking }));
+      // 上次算的先留着，算好了直接换：每改一下都先换成"正在检查"会一闪一闪
+      if (shown) upcomingBox.append(...shown);
+      else upcomingBox.append(h("span", { className: "t-dim", text: m.upcoming }), h("span", { className: "t-dim", text: m.checking }));
+      clearTimeout(staleTimer);
+      staleTimer = setTimeout(() => upcomingBox.classList.add("stale"), STALE_MS);
       previewTimer = setTimeout(() => {
         call<string[]>("preview", [c.cron, 3]).then(
           (next) => {
             if (disposed || mine !== previewSeq) return;
             const list = c.recurring ? next : next.slice(0, 1);
-            upcomingBox.textContent = "";
-            upcomingBox.append(
-              h("span", { className: "t-dim", text: m.upcoming }),
-              h("span", { text: list.map((iso) => fullDate(new Date(iso), intl)).join(" · ") }),
-            );
+            fresh();
+            shown = [h("span", { className: "t-dim", text: m.upcoming }), h("span", { text: list.map((iso) => fullDate(new Date(iso), intl)).join(" · ") })];
+            upcomingBox.replaceChildren(...shown);
           },
           (e: unknown) => {
             if (disposed || mine !== previewSeq) return;
-            upcomingBox.textContent = "";
-            upcomingBox.append(h("span", { className: "t-error", text: errText(ctx.locale, e) }));
+            fresh();
+            shown = undefined;
+            upcomingBox.replaceChildren(h("span", { className: "t-error", text: errText(ctx.locale, e) }));
           },
         );
       }, 300);
@@ -491,8 +508,11 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
           const on = when.days.includes(d);
           const btn = h("button", { className: on ? "on" : "", text: days[d], ariaPressed: String(on) });
           btn.addEventListener("click", () => {
-            when = { ...when, days: when.days.includes(d) ? when.days.filter((x) => x !== d) : [...when.days, d] };
-            renderWhenControls();
+            const on = !when.days.includes(d);
+            when = { ...when, days: on ? [...when.days, d] : when.days.filter((x) => x !== d) };
+            // 只改这一个按钮：整排重建的话焦点丢了，旁边打开着的时刻面板也收起来
+            btn.className = on ? "on" : "";
+            btn.setAttribute("aria-pressed", String(on));
             schedulePreview();
           });
           dayWrap.append(btn);
@@ -649,6 +669,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
         closeFolders?.();
         closePickers();
         clearTimeout(previewTimer);
+        clearTimeout(staleTimer);
       },
     };
   }
@@ -749,6 +770,8 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
   function draw() {
     editorCleanup?.();
     editorCleanup = undefined;
+    // 滚动的是下面重新建的 overview：隔一阵自动刷新时不跳回顶上
+    const scrolled = root.querySelector(".overview")?.scrollTop ?? 0;
     root.textContent = "";
 
     const m = msg(ctx.locale);
@@ -833,6 +856,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     inner.append(section);
     overview.append(inner);
     root.append(overview);
+    if (scrolled) overview.scrollTop = scrolled;
   }
 
   draw();

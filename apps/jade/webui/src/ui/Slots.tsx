@@ -12,6 +12,7 @@ import { prefs } from "../prefs.ts";
 import { slots } from "../slots.ts";
 import { shownWorkspaces } from "../store.ts";
 import { I } from "./icons.tsx";
+import { keepInView } from "./Menu.tsx";
 
 const ICONS = I as Record<string, (props: { size?: number; class?: string; spin?: boolean; title?: string }) => JSX.Element>;
 
@@ -30,6 +31,14 @@ export function SlotIcon(props: { name?: string; size?: number; spin?: boolean; 
 
 /** 给非 SolidJS 插件（DOM 渲染）创建一份宿主风格的图标元素 */
 export function iconElement(name: string, opts?: { size?: number; spin?: boolean }): HTMLElement {
+  const key = `${name}:${opts?.size ?? ""}:${opts?.spin ? 1 : ""}`;
+  let el = drawnIcons.get(key);
+  if (!el) drawnIcons.set(key, (el = drawIcon(name, opts)));
+  return el.cloneNode(true) as HTMLElement;
+}
+/** 画过的图标：轨迹这样的列表一次要几百个，克隆比每次画快得多。名字有限，不清 */
+const drawnIcons = new Map<string, HTMLElement>();
+function drawIcon(name: string, opts?: { size?: number; spin?: boolean }): HTMLElement {
   const tmp = document.createElement("span");
   const Comp = Object.hasOwn(ICONS, name) ? ICONS[name]! : I.plugin;
   const dispose = solidRender(() => <Comp {...(opts?.size !== undefined ? { size: opts.size } : {})} {...(opts?.spin ? { spin: true } : {})} />, tmp);
@@ -104,12 +113,21 @@ function openMenu(
   const r = pop.getBoundingClientRect();
   const clip = clipOf(anchor);
   if (r.right > clip.right - 4 || r.left < clip.left + 4) pop.classList.toggle("right", !right);
+  // 下面放不下、上面放得下：往上弹
+  if (!opts.up && r.bottom > Math.min(clip.bottom, window.innerHeight) - 4) {
+    pop.classList.add("up");
+    if (pop.getBoundingClientRect().top < Math.max(clip.top, 0) + 4) pop.classList.remove("up");
+  }
+  keepInView(pop);
   pop.style.visibility = "";
   // pointerdown：iOS 上点在不能点的地方没有 mousedown（同 Menu.tsx）
   document.addEventListener("pointerdown", outside);
   document.addEventListener("keydown", esc, true);
   return close;
 }
+
+/** 加载好的块的画法（renderBlock） */
+let blocks: typeof import("./Blocks.tsx") | undefined;
 
 /** WebContext 带上它创建的 subscribe 的清理函数，SlotMount 卸载时一并清掉（插件忘了 unsub 也不泄漏） */
 export interface HostWebContext extends WebContext {
@@ -203,12 +221,19 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
         dispose?.();
       };
       subs.add(off);
-      void import("./Blocks.tsx")
-        .then(({ Blocks, Diff }) => {
-          if (gone) return;
-          dispose = solidRender(() => (b.type === "diff" ? <Diff path={b.path} added={b.added} removed={b.removed} patch={b.patch} split={opts?.split ?? false} wrap={opts?.wrap ?? false} head={opts?.head ?? true} /> : <Blocks app={app} blocks={[b]} />), el);
-        })
-        .catch((e) => console.warn(`plugin ${plugin} renderBlock failed:`, e));
+      const draw = ({ Blocks, Diff }: typeof import("./Blocks.tsx")) => {
+        if (gone) return;
+        dispose = solidRender(() => (b.type === "diff" ? <Diff path={b.path} added={b.added} removed={b.removed} patch={b.patch} split={opts?.split ?? false} wrap={opts?.wrap ?? false} head={opts?.head ?? true} /> : <Blocks app={app} blocks={[b]} />), el);
+      };
+      const failed = (e: unknown) => console.warn(`plugin ${plugin} renderBlock failed:`, e);
+      // 加载过了就马上画：等一下的话先空一帧
+      if (blocks) {
+        try {
+          draw(blocks);
+        } catch (e) {
+          failed(e);
+        }
+      } else void import("./Blocks.tsx").then((x) => draw((blocks = x))).catch(failed);
       return off;
     },
     ...(app.openWith

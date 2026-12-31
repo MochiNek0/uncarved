@@ -7,6 +7,18 @@ import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, I
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
 export const MAX_ITEMS = 500;
 
+/**
+ * 发出去了、jade 还没回话的那条消息：先画在对话最后，不等一个来回（新会话还要等 jade 开好）。
+ * 正式的到了就换成它（putItem），是命令、排了队、没发出去时收起（app.ts 的 submit）
+ */
+export interface Sending {
+  item: Item & { kind: "user" };
+  /** 发的时候对话到哪了：这之后的用户消息才是它 */
+  after: number;
+  /** jade 收下了，这一轮开始了 */
+  taken?: boolean;
+}
+
 export interface SessionState {
   id: string;
   /** 它在哪个工作区（workspaces 的键） */
@@ -28,6 +40,7 @@ export interface SessionState {
   /** 正在跑的这一轮从什么时候开始（毫秒时间戳）：jade 给了 since 就用它，没给时从窗口收到 busy 时算 */
   busySince?: number;
   queued: string[];
+  sending?: Sending | undefined;
   /** 正在跑的工具的进度行：toolUseId → 一行 */
   progress: Record<string, Text>;
   commandProgress?: Text;
@@ -116,6 +129,8 @@ export interface Job {
  * 模型和模式是进程的，所以记在这里
  */
 export interface WorkspaceState {
+  /** 在空白页上发的，会话还没开好：开好了交给它 */
+  sending?: Sending | undefined;
   /** 显示和起 jade 用的路径（用户选的、或者索引里记的写法） */
   cwd: string;
   process: "stopped" | "starting" | "ready" | "failed";
@@ -260,6 +275,18 @@ export const emptySession = (id: string, ws: string, title?: string): SessionSta
   details: {},
 });
 
+let sendingKey = 0;
+/** 发这条时先画出来的样子；不该先画的 undefined：命令不是对话里的一条消息，在跑时发的可能是排队，正在打开的还不知道对话到哪了 */
+export function sendingOf(w: WorkspaceState | undefined, s: SessionState | undefined, text: string, images: readonly { url: string; name: string }[]): Sending | undefined {
+  if ((s ?? w)?.sending || s?.busy || s?.loading || s?.queued.length) return undefined;
+  const first = [...text][0];
+  // 命令的列表还没取到：不是字开头的都可能是简写（"!ls"）
+  if (first === "/" || (first !== undefined && (w?.commands ? w.commands.some((c) => c.prefix === first) : !/[\p{L}\p{N}\s]/u.test(first)))) return undefined;
+  const after = s?.items.reduce((n, i) => ("seq" in i ? Math.max(n, i.seq) : n), -1) ?? -1;
+  const card: CardBlock[] = images.map((i) => ({ type: "image", ref: i.url, alt: i.name }));
+  return { after, item: { kind: "user", id: `sending:${++sendingKey}`, seq: Number.MAX_SAFE_INTEGER, text, ...(card.length ? { card } : {}) } };
+}
+
 /** 一项在对话里的位置：有 seq 的就是 seq，print 排在它的 after 那一项之后 */
 const position = (i: Item) => ("seq" in i ? i.seq : i.after + 0.5);
 
@@ -272,6 +299,11 @@ export function putItem(s: SessionState, item: Item): void {
     if (old.kind === "tool" && item.kind === "tool" && old.state !== item.state) delete s.details[item.id];
     s.items[at] = item;
     return;
+  }
+  // 界面上是同一个组件，不拆掉重画
+  if (item.kind === "user" && s.sending && item.seq > s.sending.after) {
+    s.keys[item.id] = s.sending.item.id;
+    s.sending = undefined;
   }
   const p = position(item);
   let i = s.items.length;
@@ -409,6 +441,8 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
       s.busy = p.busy as string | undefined;
       s.queued = (p.queued as string[] | undefined) ?? [];
       if (!s.busy) s.commandProgress = undefined;
+      // 这一轮没留下这条消息就结束了（马上中断、出错）
+      if (!s.busy && s.sending?.taken) s.sending = undefined;
       return;
     case "status": {
       const plugin = p.plugin as string;

@@ -228,6 +228,8 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
     return el;
   };
 
+  /** 画过的行：每来一步都重画列表，没变的行接着用 */
+  const rows = new Map<string, { key: string; row: HTMLElement }>();
   const drawList = () => {
     const msg = m();
     const keep = list.scrollTop;
@@ -246,6 +248,13 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
     for (const [turn, steps] of byTurn) {
       const section = h("section", "trace-turn", h("div", "trace-turn-head", h("span", undefined, turn === 0 ? msg.beforeFirst : msg.turn(turn)), h("span", "t-dim", turnSummary(steps))));
       for (const x of steps) {
+        const key = JSON.stringify([ctx.locale, x]);
+        const had = rows.get(x.id);
+        if (had?.key === key) {
+          had.row.classList.toggle("selected", t.selected === x.id);
+          section.append(had.row);
+          continue;
+        }
         const row = h(
           "div",
           `trace-row ${x.parent ? "child" : ""} ${t.selected === x.id ? "selected" : ""} ${PROBLEM.has(x.state ?? "") ? "problem" : ""}`,
@@ -259,6 +268,7 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
         );
         row.dataset.step = x.id;
         row.addEventListener("click", () => select(t.selected === x.id ? undefined : x.id));
+        rows.set(x.id, { key, row });
         section.append(row);
       }
       list.append(section);
@@ -284,10 +294,17 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
     return h("div", "section", h("div", "section-head", h("span", undefined, label), copy), h("pre", undefined, text));
   };
 
+  /** 详情现在画的是什么：没变就不重画，选中的字、滚到哪都留着 */
+  let inspected = "";
   const drawInspector = () => {
+    const x = t.selected ? t.steps.find((s) => s.id === t.selected) : undefined;
+    const now = x ? JSON.stringify([ctx.locale, x, t.details[x.id]]) : "";
+    if (inspector && now === inspected) return;
+    inspected = now;
+    // 同一步的更新：滚到哪留着
+    const top = inspector?.dataset.step === x?.id ? (inspector?.querySelector(".inspector-body")?.scrollTop ?? 0) : 0;
     inspector?.remove();
     inspector = undefined;
-    const x = t.selected ? t.steps.find((s) => s.id === t.selected) : undefined;
     box.classList.toggle("inspecting", !!x);
     if (!x) return;
     const msg = m();
@@ -329,7 +346,9 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
       if (b) body.append(b);
     }
     inspector = h("aside", "inspector", head, body);
+    inspector.dataset.step = x.id;
     box.append(inspector);
+    if (top) body.scrollTop = top;
   };
 
   /** 拉取某一步的完整输入、输出（出错的结果不永久缓存；运行中步骤完成后会失效重取） */
@@ -355,7 +374,7 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
   const select = (id: string | undefined) => {
     t.selected = id;
     if (id !== undefined && t.details[id] && "error" in t.details[id]!) delete t.details[id];
-    drawList();
+    for (const row of list.querySelectorAll<HTMLElement>(".trace-row")) row.classList.toggle("selected", row.dataset.step === id);
     drawInspector();
     if (id === undefined || t.details[id]) return;
     fetchDetails(id);

@@ -4,13 +4,14 @@
 
 import type { WebFilePreview } from "@uncarved/jade-api/web";
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, type Resource, Show, Switch } from "solid-js";
-import { createStore, produce } from "solid-js/store";
+import { createStore, produce, unwrap } from "solid-js/store";
 import { messages } from "../i18n.ts";
 import { highlight, langOf, onCodeAction, renderMarkdownFile, sanitize } from "../markdown.ts";
 import { absolute, type PanelHost, resolveRel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import type { App } from "../app.ts";
 import { slots } from "../slots.ts";
+import { reuse } from "../steps.ts";
 import { I } from "./icons.tsx";
 import { createWebContext, SlotMount } from "./Slots.tsx";
 import { viewImage } from "./Viewer.tsx";
@@ -95,7 +96,10 @@ export function FileTree(props: { host: PanelHost; cwd: string; changed: number;
     try {
       const r = await props.host.listDir(props.cwd, path, !inIgnored(path));
       for (const e of r.entries) if (e.dir && e.ignored) ignoredDirs.add(path ? `${path}/${e.name}` : e.name);
-      put(path, { entries: r.entries, ...(r.more ? { more: true as const } : {}) });
+      // 没变的用回上次的对象：每轮结束都重读，行不重画（焦点、指着的那一行还在）
+      const was = unwrap(dirs)[path]?.entries ?? [];
+      const entries = reuse(was, r.entries, (e) => e.name, (a, b) => a.dir === b.dir && a.ignored === b.ignored);
+      put(path, { entries, ...(r.more ? { more: true as const } : {}) });
     } catch (e) {
       put(path, { error: errText(e) });
     }

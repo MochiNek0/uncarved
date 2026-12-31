@@ -78,8 +78,13 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, ..
   return el;
 }
 
+/** 上回取到的：回到概览页先画它，再去取新的 */
+let lastData: ActivityData | undefined;
+
 function renderCard(root: HTMLElement, ctx: WebContext): () => void {
-  let data: ActivityData | undefined;
+  let data = lastData;
+  /** 这次挂上以后取到了没有 */
+  let loaded = false;
   let error: string | undefined;
   /** 正在取：subscribe 来的重取不叠在一起 */
   let loading = false;
@@ -104,7 +109,8 @@ function renderCard(root: HTMLElement, ctx: WebContext): () => void {
       // 不为画这张卡片起 jade：概览页随时会挂载，闲置时结束了的 jade 不该因此又起来；jade 起来时（subscribe）再取
       const raw = await ctx.call("activity@1", "summary", [], { start: false });
       if (disposed) return;
-      data = metricsOf(raw);
+      data = lastData = metricsOf(raw);
+      loaded = true;
     } catch (e) {
       if (disposed) return;
       // 取过的留着照旧画
@@ -197,11 +203,14 @@ function renderCard(root: HTMLElement, ctx: WebContext): () => void {
     const scroller = h("div", "heatmap-scroll", grid);
     root.append(scroller);
     // 窄的时候方块图横着滚：第一次停在最右边（最近的几周），之后重画保持原来的位置
-    requestAnimationFrame(() => {
+    // 马上放好：等下一帧的话先画出一帧停在最左边的
+    const place = () => {
       if (disposed) return;
       scroller.scrollLeft = scrolled && keepScroll !== undefined ? keepScroll : scroller.scrollWidth;
       scrolled = true;
-    });
+    };
+    if (scroller.clientWidth) place();
+    else requestAnimationFrame(place);
 
     // 底下几个数和图例
     const stat = (n: number | string, text: string, title?: string) => {
@@ -226,7 +235,7 @@ function renderCard(root: HTMLElement, ctx: WebContext): () => void {
   // 换了语言时重画（数据不用重取）；还没取到时（jade 没在运行）jade 起来、重连时再取
   let lastLocale = ctx.locale;
   const unsub = ctx.subscribe(() => {
-    if (data === undefined && !loading) {
+    if (!loaded && !loading) {
       void load();
       return;
     }

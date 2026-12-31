@@ -73,6 +73,20 @@ export function usageParts(u: SessionUsage, locale: string): UsagePart[] {
   return out;
 }
 
+/** 段数和次序没变时只改字：生成时速度一秒变好几次，整排换掉的话状态栏每次都要重新认一遍、量一遍 */
+function drawSegments(root: HTMLElement, next: HTMLElement[]): void {
+  const now = [...root.children] as HTMLElement[];
+  if (now.length !== next.length || now.some((el, i) => el.dataset.statusPart !== next[i]!.dataset.statusPart)) return root.replaceChildren(...next);
+  now.forEach((el, i) => {
+    const to = next[i]!;
+    if (el.textContent !== to.textContent) el.textContent = to.textContent;
+    if (el.title !== to.title) el.title = to.title;
+    // 宿主收起它时加的类留着
+    const cls = [to.className, el.classList.contains("status-hidden") ? "status-hidden" : ""].filter(Boolean).join(" ");
+    if (el.className !== cls) el.className = cls;
+  });
+}
+
 /** 画成状态栏的元素：能收起的带 data-status-part 和 data-status-order（web@1 的 status 插槽） */
 function usageSegments(u: SessionUsage, locale: string): HTMLElement[] {
   return usageParts(u, locale).map((p) => {
@@ -104,7 +118,7 @@ function renderUsage(root: HTMLElement, ctx: WebContext): () => void {
   const draw = () => {
     const s = ctx.session;
     const u = s ? known.get(s) : undefined;
-    root.replaceChildren(...(u ? usageSegments(u, ctx.locale) : []));
+    drawSegments(root, u ? usageSegments(u, ctx.locale) : []);
   };
   const load = () => {
     draw();

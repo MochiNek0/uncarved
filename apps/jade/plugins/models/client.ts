@@ -351,7 +351,7 @@ function mountPopupMenu(
     pop.remove();
     pop = undefined;
     btn.setAttribute("aria-expanded", "false");
-    document.removeEventListener("mousedown", onOut);
+    document.removeEventListener("pointerdown", onOut);
     document.removeEventListener("keydown", onKey, true);
     onClose?.();
   };
@@ -372,11 +372,15 @@ function mountPopupMenu(
     pop = h("div", { className: `menu-pop ${side}` }, renderPop(close));
     wrap.append(pop);
     btn.setAttribute("aria-expanded", "true");
-    document.addEventListener("mousedown", onOut);
+    // pointerdown：iOS 上点在不能点的地方没有 mousedown（同宿主的菜单）
+    document.addEventListener("pointerdown", onOut);
     document.addEventListener("keydown", onKey, true);
   });
   return close;
 }
+
+/** 设置页顶上那个按钮上回写着什么 */
+let lastTop = "";
 
 /** 顶部"在用的模型"下拉选择器（和工具栏的模型选择器一样：模型 + 思考力度） */
 function renderModelPicker(
@@ -424,11 +428,12 @@ function renderModelPicker(
     const m = msg(ctx.locale);
     btn.title = m.model;
     const cur = options?.current;
-    if (!cur) {
-      labelEl.textContent = m.noModel;
-    } else {
+    // 还没取到：先写上回的，不说"没有模型"
+    if (!options && !failed) labelEl.textContent = lastTop || "…";
+    else if (!cur) labelEl.textContent = m.noModel;
+    else {
       const e = effortOf(currentRow());
-      labelEl.textContent = e ? `${cur} · ${e}` : cur;
+      labelEl.textContent = lastTop = e ? `${cur} · ${e}` : cur;
     }
     iconSlot.textContent = "";
     iconSlot.append(pending ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }));
@@ -448,6 +453,7 @@ function renderModelPicker(
       .catch((e: unknown) => {
         if (disposed || mine !== loadSeq) return;
         failed = errText(ctx.locale, e);
+        updateButton();
         if (popContainer) drawPop();
       });
   };
@@ -1243,8 +1249,9 @@ function renderServiceEditor(
               h("span", { className: "switch-knob" }),
             );
             vidSw.addEventListener("click", () => {
-              rows[i]!.video = !rows[i]!.video;
-              draw();
+              const on = (rows[i]!.video = !rows[i]!.video);
+              vidSw.classList.toggle("on", on);
+              vidSw.setAttribute("aria-checked", String(on));
             });
             moreBox.append(h("div", { className: "form-field", title: m.videoHint }, h("span", { className: "model-more-label", text: m.videoLabel }), vidSw));
           }

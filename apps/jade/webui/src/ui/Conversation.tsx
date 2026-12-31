@@ -12,6 +12,7 @@ import { runTime } from "../format.ts";
 import { mathVersion, newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import { fileExists, linkPath, type PanelHost } from "../panel.ts";
 import { Pacer } from "../pace.ts";
+import { patchNodes } from "../patch.ts";
 import { reducedMotion, visible } from "../prefs.ts";
 import { type CardBlock, type Item, liveOf } from "../protocol.ts";
 import { resolveText, slots } from "../slots.ts";
@@ -92,6 +93,12 @@ const Opened = createContext<{ get: (id: string) => boolean | undefined; set: (i
 /** 每个会话点开、收起了什么，离开时看到哪（stick：在底部跟着最新的）。放在组件外面：换会话、去别的页再回来都还在 */
 const [openedIn, setOpenedIn] = createStore<Record<string, Record<string, boolean>>>({});
 const places = new Map<string, { top: number; stick: boolean }>();
+
+/** 换到很长的会话：先画最后这么多段，画出来以后再一批一批往上补，不等几百条全排好版 */
+const FIRST = 30;
+const BATCH = 40;
+/** 两批之间让出来的时间：这期间画面、按键照常 */
+const FILL_MS = 30;
 
 /** 这一项点开了没有：用户点过就照用户的，否则 fallback */
 function useOpen(id: () => string, fallback: () => boolean = () => false) {
@@ -176,7 +183,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
   });
   // 新的项、流式输出开始和结束、进度：在底部时跟着滚；流式输出的文字画上去时由 StreamingMarkdown 叫
   // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
-  createEffect(on(() => [props.s.items.at(-1)?.id, props.s.live.length, Object.keys(props.s.progress).length, props.s.id], () => follow()));
+  createEffect(on(() => [props.s.items.at(-1)?.id, props.s.live.length, props.s.sending?.item.id, Object.keys(props.s.progress).length, props.s.id], () => follow()));
   createEffect(
     on(
       () => props.s.id,
@@ -202,10 +209,44 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
   // 段按 key 画（字符串）：组往后加步、项更新时组件留着，展开的状态不丢
   // 没变的段用回上次的对象：一步的状态变了，只有它那一段重算
   // 正在生成的回复接在后面，和正式的项一样分段；每一段的字变多时这里不重算（segments 不看字）
-  const all = createMemo(() => (props.s.live.length ? [...props.s.items, ...props.s.live] : props.s.items));
+  // 发出去了还没回话的那条也是
+  const all = createMemo(() => (props.s.live.length || props.s.sending ? [...props.s.items, ...(props.s.sending ? [props.s.sending.item] : []), ...props.s.live] : props.s.items));
   const segs = createMemo<Segment[]>((prev) => reuse(prev, segments(all(), !!props.s.busy, (i) => props.s.keys[i.id] ?? i.id), (g) => g.key, sameSegment), []);
-  // 画的时候 key 带上会话：两个会话里的项可能同名（a9），换会话时不能接着用上一个的组件（会演收起的动画）
-  const drawn = createMemo(() => new Map(segs().map((g) => [`${props.s.id} ${g.key}`, g])));
+  // 画的时候 key 带上会话：两个会话里的项可能同名（a9），换会话时不能接着用上一个的组件（会演收起的动画）。
+  // 正在发的那条编号不重：从空白页到它的会话是同一个组件
+  const drawn = createMemo(() => new Map(segs().map((g) => [g.key.startsWith("sending:") ? g.key : `${props.s.id} ${g.key}`, g])));
+
+  /** 现在画最后几段。上回停在中间的要放回原处，一次画全 */
+  const [fill, setFill] = createSignal<{ id: string; n: number }>({ id: "", n: 0 });
+  const filled = () => (fill().id === props.s.id ? fill().n : (places.get(props.s.id)?.stick ?? true) ? FIRST : Infinity);
+  const keys = createMemo(() => {
+    const k = [...drawn().keys()];
+    return k.length > filled() ? k.slice(-filled()) : k;
+  });
+  const partial = () => keys().length < drawn().size;
+  createEffect(
+    on([() => props.s.id, partial, filled, () => props.s.loading], ([id, part, n, loading]) => {
+      if (!part) {
+        // 都画出来了：以后来的新项不再从上面去掉
+        if (n !== Infinity && !loading) setFill({ id, n: Infinity });
+        return;
+      }
+      const timer = setTimeout(() => {
+        const height = box.scrollHeight;
+        const top = box.scrollTop;
+        // 同 earlier：位置自己补
+        box.style.overflowAnchor = "none";
+        setFill({ id, n: n + BATCH });
+        if (stick) toBottom();
+        else {
+          box.scrollTop = top + box.scrollHeight - height;
+          lastTop = box.scrollTop;
+        }
+        box.style.overflowAnchor = "";
+      }, FILL_MS);
+      onCleanup(() => clearTimeout(timer));
+    }),
+  );
 
   // ---------- 右边的"我发过的"：一条一道横线，指上去展开成列表，点了滚回那条 ----------
   const mine = createMemo<{ id: string; text: string }[]>((prev) => reuse(prev, userMessages(props.s.items), (x) => x.id, (x, y) => x.text === y.text), []);
@@ -225,6 +266,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
   };
   createEffect(on(() => [mine().length, props.s.id], () => queueMicrotask(track)));
   const jump = (id: string) => {
+    setFill({ id: props.s.id, n: Infinity });
     const el = box.querySelector<HTMLElement>(`.msg.user[data-id="${CSS.escape(id)}"]`);
     if (!el) return;
     stick = false;
@@ -287,11 +329,14 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     setLoading(true);
     const { id } = props.s;
     const height = box.scrollHeight;
+    // 位置由下面补：浏览器自己的滚动锚定再补一次就跳过头了
+    box.style.overflowAnchor = "none";
     try {
       await props.app.loadItems(id, true);
       // 留在原来看的位置；等的时候换了会话的，不动那个会话的
       if (props.s.id === id) box.scrollTop += box.scrollHeight - height;
     } finally {
+      box.style.overflowAnchor = "";
       setLoading(false);
     }
   };
@@ -302,7 +347,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
         <div class="conv-wrap">
           <div class="conversation" ref={box} onScroll={onScroll} onWheel={onWheel} onClick={onClick}>
             <div class="column">
-              <Show when={props.s.more}>
+              <Show when={props.s.more && !partial()}>
                 <button class="earlier" disabled={loading()} onClick={earlier}>
                   {loading() ? m().loading : m().showEarlier}
                 </button>
@@ -312,17 +357,18 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
                   <I.busy spin /> {m().loadingConversation}
                 </div>
               </Show>
-              <For each={[...drawn().keys()]}>
+              <For each={keys()}>
                 {(key) => <Show when={drawn().get(key)}>{(g) => <SegmentView app={props.app} s={props.s} seg={g()} />}</Show>}
               </For>
-              {/* 在跑时最后一行写着跑了多久（同 dsh）。发出请求、回复还没开始时前面是三个跳的点、字闪着光（思考、写字、跑工具各有自己的动画） */}
+              {/* 在跑时最后一行写着跑了多久（同 dsh）。发出请求、回复还没开始时后面是三个跳的点、字闪着光（思考、写字、跑工具各有自己的动画） */}
               <Show when={props.s.busy && props.s.commandProgress === undefined}>
                 <div class="working">
+                  <span class={doing(props.s) === "waiting" ? "shimmer" : ""}>{props.s.busy}</span>
+                  <Show when={props.s.busySince}>{(t) => <span class="run-clock">{runTime(now() - t())}</span>}</Show>
+                  {/* 在最后面：一步接一步时它出来、消失，前面的字不左右挪 */}
                   <Show when={doing(props.s) === "waiting"}>
                     <Pulse doing="waiting" />
                   </Show>
-                  <span class={doing(props.s) === "waiting" ? "shimmer" : ""}>{props.s.busy}</span>
-                  <Show when={props.s.busySince}>{(t) => <span class="run-clock">{runTime(now() - t())}</span>}</Show>
                 </div>
               </Show>
               <Show when={props.s.commandProgress !== undefined}>
@@ -407,10 +453,11 @@ function Smooth(props: { class: string; children: JSX.Element }) {
 }
 
 /**
- * 正在流式输出的 markdown：已经结束的块渲染一次、留在页面里，每次只换掉最后两块（markdown.ts 的 streamMarkdown）。
+ * 正在流式输出的 markdown：已经结束的块渲染一次、留在页面里，每次只重新渲染最后两块（markdown.ts 的 streamMarkdown），
+ * 其中没变的元素也留着（patch.ts）。
  * 块直接放在这个元素下面，不包一层：样式里的 .md > :last-child 等要看得到它们。
  *
- * 文字匀速放出来（pace.ts），每帧最多画一次；last：不会再来了，放完了叫 onDone。
+ * 文字匀速放出来（pace.ts），每帧最多画一次；last：不会再来了，放完了叫 onDone；whole：完整的到了，放完时换成整段渲染的。
  *
  * 没写完的长代码块一截一截地接（StreamStep 的 code）。别的大块（长表格、长列表）每次都要整块重新渲染：
  * 画一次用了多久，就歇它的几倍再画下一次，短的照旧来一段画一段
@@ -419,14 +466,21 @@ const REST = 4;
 const REST_MAX_MS = 250;
 /** 这么快就画完的不用歇 */
 const QUICK_MS = 4;
-function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; last?: boolean; onDone?: () => void; onUpdate?: () => void; onScroll?: (e: Event) => void }) {
+function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; last?: boolean; whole?: boolean; onDone?: () => void; onUpdate?: (now: boolean) => void; onScroll?: (e: Event) => void }) {
   let el!: HTMLDivElement;
   const st = newStreamed();
-  /** 上次的最后两块：下次换掉 */
+  /** 上次的最后两块，和画它们用的原样 */
   let tail: ChildNode[] = [];
+  let tailWas: ChildNode[] = [];
+  /** 已经结束的块，和画它们用的原样：写完时和整段渲染的比（finish） */
+  let settled: ChildNode[] = [];
+  let settledWas: ChildNode[] = [];
   /** 没写完的长代码块里还没定下来的那一截 */
   let codeTail: ChildNode[] = [];
+  /** 最后一块里接过代码（addCode） */
+  let grown = false;
   const addCode = (code: { append: string; tail: string }) => {
+    grown = true;
     const box = el.lastElementChild?.querySelector("pre code");
     // 每截自己成一块：往后加时前面的不重新排版
     const piece = (html: string) => {
@@ -446,7 +500,8 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
   /** 画在页面上的文字；公式的引擎加载完了也要重画 */
   let drawnText: string | undefined;
   let drawnMath: number | undefined;
-  const draw = (text: string) => {
+  /** now：已经在画这一帧之前（requestAnimationFrame 里）了，再等一帧就先画出没滚到底的一帧，底部那行会上下抖 */
+  const draw = (text: string, now: boolean) => {
     drawnText = text;
     drawnMath = mathVersion();
     const start = performance.now();
@@ -454,26 +509,70 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
     if (r.reset) {
       el.replaceChildren();
       tail = [];
+      tailWas = [];
+      settled = [];
+      settledWas = [];
     }
     // 接着写没写完的长代码块：别的都不动
     if (r.code && !r.tail) {
       for (const n of codeTail) n.remove();
       addCode(r.code);
-      return drawn(start);
+      return drawn(start, now);
     }
-    for (const n of tail) n.remove();
-    if (r.append) el.insertAdjacentHTML("beforeend", r.append);
     const t = document.createElement("template");
-    t.innerHTML = r.tail;
-    tail = [...t.content.childNodes];
-    el.append(t.content);
+    // 有新结束的块时它们就是上次最后两块的开头：一起比，留得下来的留着
+    t.innerHTML = r.append + r.tail;
+    const blocks = [...t.content.childNodes];
+    // 一截一截接的代码不在原样里：整个换掉
+    const plain = !codeTail.length && !grown;
+    if (!plain) for (const n of tail) n.remove();
+    const nodes = patchNodes(el, plain ? tail : [], plain ? tailWas : [], blocks);
+    codeTail = [];
+    grown = false;
+    // 结束的块以后不再动：只记最后两块
+    t.innerHTML = r.append;
+    const done = r.append ? t.content.childNodes.length : 0;
+    settled.push(...nodes.slice(0, done));
+    settledWas.push(...blocks.slice(0, done));
+    tail = nodes.slice(done);
+    tailWas = blocks.slice(done);
     if (r.code) addCode(r.code);
-    drawn(start);
+    drawn(start, now);
   };
-  const drawn = (start: number) => {
-    props.onUpdate?.();
+  const drawn = (start: number, now: boolean) => {
+    props.onUpdate?.(now);
     const end = performance.now();
     next = end - start < QUICK_MS ? 0 : end + Math.min(REST_MAX_MS, (end - start) * REST);
+  };
+  /** 写完、放完了：以后就是一段普通的 markdown */
+  let finished = false;
+  /**
+   * 换成整段渲染的（引用式链接这样的要看到全文才对）。多半和画着的一样：一样的块留着，
+   * 选中的字、代码块的换行、横着滚到哪都还在，不整段重画
+   */
+  const finish = () => {
+    drawnText = props.text;
+    drawnMath = mathVersion();
+    const t = document.createElement("template");
+    t.innerHTML = renderMarkdown(props.text);
+    const whole = [...t.content.childNodes];
+    const live = [...settled, ...tail];
+    const was = [...settledWas, ...tailWas];
+    // 后来又改了（finished）、对不上号：全换
+    if (finished || live.length !== el.childNodes.length) el.replaceChildren(...whole);
+    else {
+      const last = was.length - 1;
+      live.forEach((n, i) => {
+        const now = whole[i];
+        if (!now) n.remove();
+        // 一截一截接的代码不在原样里
+        else if ((i === last && grown) || !was[i]!.isEqualNode(now)) n.replaceWith(now);
+      });
+      el.append(...whole.slice(live.length));
+    }
+    finished = true;
+    settled = settledWas = tail = tailWas = codeTail = [];
+    props.onUpdate?.(true);
   };
   // 页面在后台时没有帧，回来的第一帧按过去的时间一次补上
   const tick = () => {
@@ -481,14 +580,18 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
     const now = performance.now();
     const text = reducedMotion() ? pacer.flush() : pacer.step(now);
     const stale = () => text !== drawnText || mathVersion() !== drawnMath;
-    if (stale() && now >= next) draw(text);
+    if (stale() && now >= next) draw(text, true);
     if (pacer.pending || stale()) frame = requestAnimationFrame(tick);
-    else if (props.last) props.onDone?.();
+    else if (props.last) {
+      if (props.whole) finish();
+      props.onDone?.();
+    }
   };
   createEffect(
-    on([() => props.text, mathVersion, () => props.last], () => {
+    on([() => props.text, mathVersion, () => props.last, () => props.whole], () => {
+      if (finished) return void ((props.text !== drawnText || mathVersion() !== drawnMath) && finish());
       pacer.feed(props.text, performance.now(), props.last);
-      if (drawnText === undefined) draw(reducedMotion() ? pacer.flush() : pacer.shown);
+      if (drawnText === undefined) draw(reducedMotion() ? pacer.flush() : pacer.shown, false);
       frame ||= requestAnimationFrame(tick);
     }),
   );
@@ -542,12 +645,12 @@ function Thinking(props: { item: Of<"thinking"> }) {
             }}
             // 只露最后几行：写进去之后滚到底；滚上去看之前的内容时不打断
             onScroll={onScroll}
-            onUpdate={() => {
+            onUpdate={(now) => {
               if (body) {
                 if (stick) body.scrollTop = body.scrollHeight;
                 fade(body);
               }
-              follow();
+              follow(now);
             }}
           />
         </Show>
@@ -587,6 +690,8 @@ function SegmentView(props: { app: App; s: SessionState; seg: Segment }) {
   );
 }
 
+/** 工具跑完后摘要再显示这么久"在跑" */
+const LINGER_MS = 300;
 /**
  * 一组过程：平时一行摘要；正在跑时摘要转圈、下面是最后一步；点开是一行一步。
  * 只有一步时没有摘要，直接是那一步：来了第二步才多出摘要，还是这个组件，高度平滑地变（Smooth）。
@@ -610,13 +715,25 @@ function Steps(props: { app: App; s: SessionState; id: string; steps: Item[]; li
     return l && !l.done ? last : undefined;
   };
   /** 组里正在跑的工具：转圈；在等审批：扩散的环。别的时候（等模型）动画在对话底部 */
-  const running = () => {
+  const state = createMemo(() => {
     if (!props.live) return undefined;
     const t = props.steps.filter((i) => i.kind === "tool");
     if (t.some((i) => i.state === "awaiting")) return "awaiting" as const;
     if (t.some((i) => i.state === "running")) return "tool" as const;
     return undefined;
-  };
+  });
+  /** 几个很快的工具一个接一个：中间那一下还当在跑，图标和字的光不一闪一闪 */
+  const [linger, setLinger] = createSignal(false);
+  createEffect(
+    on(state, (now, was) => {
+      const keep = was === "tool" && now === undefined && props.live;
+      setLinger(keep);
+      if (!keep) return;
+      const timer = setTimeout(() => setLinger(false), LINGER_MS);
+      onCleanup(() => clearTimeout(timer));
+    }),
+  );
+  const running = () => state() ?? (linger() && props.live ? ("tool" as const) : undefined);
   return (
     <Smooth class={`steps ${many() ? "" : "single"} ${open() ? "open" : ""} ${props.live ? "live" : ""}`}>
       <Show when={many()}>
@@ -668,7 +785,10 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
               )}
             </For>
             <Show when={splitFiles(i().text).text}>{(t) => <div class="bubble">{t()}</div>}</Show>
-            <MessageActions app={props.app} role="user" message={{ id: i().id, role: "user", text: i().text }} />
+            {/* 还没到 jade 那里的没有操作 */}
+            <Show when={!i().id.startsWith("sending:")}>
+              <MessageActions app={props.app} role="user" message={{ id: i().id, role: "user", text: i().text }} />
+            </Show>
           </div>
         )}
       </Match>
@@ -896,24 +1016,27 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
   );
 }
 
-/** 模型的一段回复。正在生成的匀速放出来；完整的到了，把剩下的放完再换成整段渲染的 */
+/** 模型的一段回复。正在生成的匀速放出来；完整的到了，把剩下的放完，还是那个元素（不拆掉重画） */
 function Reply(props: { app: App; item: Of<"assistant"> }) {
   const follow = useContext(Follow);
   const hasActions = () => slots.messageActions("assistant").length > 0;
   const live = () => liveOf(props.item);
-  const [streaming, setStreaming] = createSignal(live() !== undefined);
+  /** 来的时候正在生成 */
+  const streamed = untrack(() => live() !== undefined);
+  const [streaming, setStreaming] = createSignal(streamed);
   const body = () => (
-    <Show when={streaming()} fallback={<div class="msg assistant md" innerHTML={renderMarkdown(props.item.text)} />}>
+    <Show when={streamed} fallback={<div class="msg assistant md" innerHTML={renderMarkdown(props.item.text)} />}>
       <StreamingMarkdown
         // 后面有新的一段了：末尾不再闪
-        class={`msg assistant md ${live()?.done ? "" : "streaming"}`}
+        class={`msg assistant md ${live()?.done || !streaming() ? "" : "streaming"}`}
         text={props.item.text}
         last={!live() || live()!.done === true}
-        onUpdate={() => follow()}
+        whole={!live()}
+        onUpdate={follow}
         onDone={() => {
           if (live()) return;
           setStreaming(false);
-          follow();
+          follow(true);
         }}
       />
     </Show>

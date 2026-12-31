@@ -117,6 +117,18 @@ export function Code(props: { path?: string; lang?: string; text: string; startL
   );
 }
 
+/** 最近几个 diff 高亮过的行：审阅里切并排、换行时整块重新挂载，不重新高亮 */
+const LIT_KEPT = 4;
+const litKept = new Map<string, Map<string, string>>();
+function litLines(patch: string, lang: string | undefined): Map<string, string> {
+  const key = `${lang ?? ""}\n${patch}`;
+  const lines = litKept.get(key) ?? new Map<string, string>();
+  litKept.delete(key);
+  litKept.set(key, lines);
+  if (litKept.size > LIT_KEPT) litKept.delete(litKept.keys().next().value!);
+  return lines;
+}
+
 /** diff：卡片里是 unified；审阅里可以并排（split）、换行（wrap），标题由审阅自己画（head: false） */
 export function Diff(props: { path: string; added: number; removed: number; patch: string; split?: boolean; wrap?: boolean; head?: boolean }) {
   const rows = createMemo(() => parsePatch(props.patch));
@@ -124,10 +136,10 @@ export function Diff(props: { path: string; added: number; removed: number; patc
   /** 每行高亮过的：并排时上下文两边各画一次、单栏和并排之间切换时，都不重新高亮 */
   const lit = createMemo(() => {
     const l = lang();
-    const done = new Map<DiffRow, string>();
+    const done = litLines(props.patch, l);
     return (r: DiffRow) => {
-      const html = done.get(r) ?? highlight(r.text, l);
-      done.set(r, html);
+      const html = done.get(r.text) ?? highlight(r.text, l);
+      done.set(r.text, html);
       return html;
     };
   });

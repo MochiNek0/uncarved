@@ -10,9 +10,9 @@
     <style>
       /* 启动画面：窗口一出现就有（窗口等这一页加载完才显示，见 lib.rs），jade 起来、侧栏的列表到了以后淡出（main.tsx） */
       html, body { margin: 0; height: 100%; background: #ffffff; }
-      html[data-theme="dark"], html[data-theme="dark"] body { background: #151718; }
+      html[data-theme="dark"], html[data-theme="dark"] body { background: #131315; }
       @media (prefers-color-scheme: dark) {
-        html:not([data-theme="light"]), html:not([data-theme="light"]) body { background: #151718; }
+        html:not([data-theme="light"]), html:not([data-theme="light"]) body { background: #131315; }
       }
       #splash { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; background: inherit; transition: opacity 0.24s ease; }
       /* 桌面版先显示壳的启动页（apps/desktop/index.html），再换成这一页。那一页上面让出 32px 给窗口按钮，这里也让，不然图标往上跳 16px。

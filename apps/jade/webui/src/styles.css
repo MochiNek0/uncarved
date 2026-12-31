@@ -960,6 +960,10 @@ header.title .back {
     transform: scale(1);
   }
 }
+/* 对话底部的点：只空一下（下一步马上就开始）时不出来 */
+.working .pulse.dots {
+  animation: deleting-in 0.12s 0.2s both;
+}
 /* 写字：一个闪的点，正在流式输出的回复跟在最后一段后面 */
 .pulse.caret-dot,
 .md.streaming > :last-child::after {
@@ -972,6 +976,10 @@ header.title .back {
   background: var(--fg);
   vertical-align: middle;
   animation: caret-blink 1s ease-in-out infinite;
+}
+/* 不占宽度：写到行尾时不会把它自己挤到下一行，一行的高度忽有忽无 */
+.md.streaming > :last-child::after {
+  margin-right: -12px;
 }
 .md.streaming > .code-block:last-child::after,
 .md.streaming > pre:last-child::after,
@@ -1222,6 +1230,14 @@ header.title .back {
   border-radius: var(--radius-sm);
   color: var(--fg-dim);
   font-size: var(--text-sm);
+}
+/* 收起的箭头（13px）和在跑的进度条（14px）一样宽：换来换去时后面的字不挪 */
+.steps-head > .chev {
+  flex: none;
+  margin-right: 1px;
+}
+.steps-head > .pulse {
+  flex: none;
 }
 .steps-head:hover {
   color: var(--fg);
@@ -4507,6 +4523,10 @@ dl.meta dd {
   flex-wrap: wrap;
   gap: 6px;
   font-size: var(--text-xs);
+  transition: opacity 0.12s;
+}
+.sched-upcoming.stale {
+  opacity: 0.5;
 }
 
 /* 插件插槽挂载容器（docs/design/web.md 6.2） */
@@ -4907,6 +4927,8 @@ dl.meta dd {
 }
 /* 不占高度：出来、收起时居中的输入框不跟着挪。等了一会儿才说：平时一秒左右就起好了 */
 .stage-wait {
+  /* 写在输入框前面，显示在它下面 */
+  order: 1;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -4918,6 +4940,19 @@ dl.meta dd {
 }
 .stage .composer {
   max-width: 780px;
+}
+/* 有了消息的对话，和它下面的输入框 */
+.talk {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 第一条消息已经画在对话里：在输入框上面 */
+.talk > .stage-wait {
+  order: 0;
+  align-self: center;
+  top: -14px;
 }
 
 /* ---------- 窗口自己画的标题栏（decorations: false）：右上角的三个按钮，标题栏给它们留出位置 ---------- */

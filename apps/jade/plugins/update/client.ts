@@ -93,6 +93,19 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: { className?: 
   return el;
 }
 
+/** 重画以后，变了的开关、单选从原来的样子滑过去：元素是新的，不这样过渡放不出来 */
+function redrawMoving(root: HTMLElement, draw: () => void): void {
+  const all = () => [...root.querySelectorAll<HTMLElement>('[role="switch"], [role="radio"]')];
+  const before = all().map((el) => el.getAttribute("aria-checked"));
+  draw();
+  const now = all();
+  if (now.length !== before.length) return;
+  const moved = now.filter((el, i) => el.getAttribute("aria-checked") !== before[i]);
+  for (const el of moved) el.classList.toggle("on");
+  if (moved.length) void root.offsetWidth;
+  for (const el of moved) el.classList.toggle("on");
+}
+
 function button(className: string, text: string, onClick: () => void, disabled = false): HTMLButtonElement {
   const b = h("button", { className, text });
   b.disabled = disabled;
@@ -247,7 +260,7 @@ function renderPage(root: HTMLElement, ctx: WebContext): () => void {
         ++opSeq;
         status = { kind: "idle" };
       }
-      draw();
+      redrawMoving(root, draw);
       if (key === "channel") void load();
     } catch (e) {
       if (!disposed) ctx.toast(errMsg(e), "error");
