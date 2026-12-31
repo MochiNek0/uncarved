@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Item, ToolState } from "../src/protocol.ts";
-import { doing, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../src/steps.ts";
+import { doing, nextBatch, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../src/steps.ts";
 
 const tool = (seq: number, name = "read_file", state: ToolState = "done", extra: Partial<Item> = {}): Item =>
   ({ kind: "tool", id: `t${seq}`, seq, toolUseId: `u${seq}`, name, call: `${name}()`, state, ...extra }) as Item;
@@ -95,4 +95,18 @@ test("recomputed segments keep the objects that did not change, and the whole li
   // 在跑没在跑不一样
   const steps = a.slice(1, 3);
   expect(again(again([], steps), steps, true)[0]).toMatchObject({ live: true });
+});
+
+test("a long session is drawn in batches: few long replies or many short rows, always at least one, until all are in", () => {
+  const seg = (n: number, chars: number) => ({ key: `a${n}`, item: { kind: "assistant", id: `a${n}`, text: "字".repeat(chars) } as Item });
+  const long = Array.from({ length: 100 }, (_, i) => seg(i, 2000));
+  expect(nextBatch(long, 0)).toBe(4);
+  expect(nextBatch(long, 4)).toBe(8);
+  expect(nextBatch(long, 98)).toBe(100);
+  expect(nextBatch(long, 100)).toBe(100);
+  expect(nextBatch(Array.from({ length: 100 }, (_, i) => seg(i, 5)), 0)).toBe(40);
+  expect(nextBatch([seg(0, 50_000)], 0)).toBe(1);
+  expect(nextBatch([], 0)).toBe(0);
+  // 从最后数起：前面很长的不算进来
+  expect(nextBatch([seg(0, 50_000), seg(1, 5), seg(2, 5)], 0)).toBe(3);
 });

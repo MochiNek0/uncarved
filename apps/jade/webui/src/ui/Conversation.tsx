@@ -13,10 +13,10 @@ import { mathVersion, newStreamed, onCodeAction, renderMarkdown, streamMarkdown 
 import { fileExists, linkPath, type PanelHost } from "../panel.ts";
 import { Pacer } from "../pace.ts";
 import { patchNodes } from "../patch.ts";
-import { reducedMotion, visible } from "../prefs.ts";
+import { isWebKit, reducedMotion, visible } from "../prefs.ts";
 import { type CardBlock, type Item, liveOf } from "../protocol.ts";
 import { resolveText, slots } from "../slots.ts";
-import { answersOf, doing, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../steps.ts";
+import { answersOf, doing, nextBatch, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { splitFiles } from "../uploads.ts";
 import { Blocks, Files } from "./Blocks.tsx";
@@ -94,9 +94,7 @@ const Opened = createContext<{ get: (id: string) => boolean | undefined; set: (i
 const [openedIn, setOpenedIn] = createStore<Record<string, Record<string, boolean>>>({});
 const places = new Map<string, { top: number; stick: boolean }>();
 
-/** 换到很长的会话：先画最后这么多段，画出来以后再一批一批往上补，不等几百条全排好版 */
-const FIRST = 30;
-const BATCH = 40;
+/** 换到很长的会话：先画最后一批（steps.ts 的 nextBatch），画出来以后再一批一批往上补，不等几百条全排好版 */
 /** 两批之间让出来的时间：这期间画面、按键照常 */
 const FILL_MS = 30;
 
@@ -162,8 +160,9 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     onCleanup(() => ro.disconnect());
   });
   // 离得远的段标上 far：侧栏、右栏滑动时它们不排版、不画（styles.css 的 .sliding），对话很长时少掉帧
+  // WebKit（Linux、macOS 的桌面版，Safari）除外：那里 content-visibility 开、关各要卡一下，对话越长越久（几百段时半秒），比照常排版慢得多
   onMount(() => {
-    if (typeof IntersectionObserver === "undefined") return;
+    if (typeof IntersectionObserver === "undefined" || isWebKit(navigator.userAgent)) return;
     const io = new IntersectionObserver(
       (es) => {
         for (const e of es) e.target.classList.toggle("far", !e.isIntersecting);
@@ -218,7 +217,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
 
   /** 现在画最后几段。上回停在中间的要放回原处，一次画全 */
   const [fill, setFill] = createSignal<{ id: string; n: number }>({ id: "", n: 0 });
-  const filled = () => (fill().id === props.s.id ? fill().n : (places.get(props.s.id)?.stick ?? true) ? FIRST : Infinity);
+  const filled = () => (fill().id === props.s.id ? fill().n : (places.get(props.s.id)?.stick ?? true) ? nextBatch(segs(), 0) : Infinity);
   const keys = createMemo(() => {
     const k = [...drawn().keys()];
     return k.length > filled() ? k.slice(-filled()) : k;
@@ -236,7 +235,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
         const top = box.scrollTop;
         // 同 earlier：位置自己补
         box.style.overflowAnchor = "none";
-        setFill({ id, n: n + BATCH });
+        setFill({ id, n: nextBatch(segs(), n) });
         if (stick) toBottom();
         else {
           box.scrollTop = top + box.scrollHeight - height;
