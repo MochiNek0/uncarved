@@ -30,7 +30,8 @@ function onPath(name: string, env: Env): string | undefined {
 export function clipboardCommand(env: Env = process.env, platform: string = process.platform): string[] | undefined {
   if (platform !== "linux" || env.SSH_CONNECTION || env.SSH_TTY) return undefined;
   const wl = env.WAYLAND_DISPLAY && onPath("wl-copy", env);
-  if (wl) return [wl];
+  // 不写类型时 wl-copy 按内容猜：带 #!/usr/bin/perl 的代码会标成 application/x-perl，别的程序当文字粘贴就什么都没有
+  if (wl) return [wl, "--type", "text/plain"];
   if (!env.DISPLAY) return undefined;
   const xclip = onPath("xclip", env);
   if (xclip) return [xclip, "-selection", "clipboard"];

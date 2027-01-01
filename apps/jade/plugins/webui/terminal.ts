@@ -74,6 +74,19 @@ interface BunPty {
 
 /** 停住时最多攒这么多输出，再多就丢最早的 */
 const HELD_BYTES = 4 * 1024 * 1024;
+/** 丢了的地方写上这一行：先中止停在一半的转义序列（CAN），颜色、字符集还原 */
+const DROPPED = Buffer.from("\x18\x1b[0m\x0f\r\n[jade: output dropped, the connection was too slow]\r\n");
+
+/** 前面的丢了，从哪里接着显示：下一行开头，或者下一个转义序列；都没有时从一个完整的字开始 */
+function cleanStart(b: Buffer): Buffer {
+  for (let i = 0; i < b.length; i++) {
+    if (b[i] === 0x0a) return b.subarray(i + 1);
+    if (b[i] === 0x1b) return b.subarray(i);
+  }
+  let i = 0;
+  while (i < b.length && (b[i]! & 0xc0) === 0x80) i++;
+  return b.subarray(i);
+}
 /** shell 退出后等剩下的输出这么久 */
 const DRAIN_MS = 200;
 
@@ -85,14 +98,17 @@ function bunPty(): PtyModule | undefined {
     spawn(file, args, { name = "xterm-256color", cols, rows, cwd, env }) {
       let onData: ((d: Buffer) => void) | undefined;
       let onExit: ((e: { exitCode: number }) => void) | undefined;
-      // Bun 的终端不能停下不读：停住时先攒着，免得刷屏的程序把内存占满
+      // Bun 的终端不能停下不读：停住时先攒着；攒太多就丢最早的，免得刷屏的程序把内存占满
       let paused = false;
       let held: Buffer[] = [];
       let size = 0;
+      let dropped = false;
       const flush = () => {
         const all = held;
+        if (dropped && all[0]) all.splice(0, 1, DROPPED, cleanStart(all[0]));
         held = [];
         size = 0;
+        dropped = false;
         for (const d of all) onData?.(d);
       };
       let ended!: () => void;
@@ -109,7 +125,10 @@ function bunPty(): PtyModule | undefined {
             if (!paused && onData) return onData(b);
             held.push(b);
             size += b.length;
-            while (size > HELD_BYTES && held.length > 1) size -= held.shift()!.length;
+            while (size > HELD_BYTES && held.length > 1) {
+              size -= held.shift()!.length;
+              dropped = true;
+            }
           },
           exit: () => ended(),
         },

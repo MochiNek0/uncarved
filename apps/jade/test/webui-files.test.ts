@@ -410,6 +410,18 @@ test.skipIf(process.platform === "win32")("under Bun a terminal stays open, take
     expect(out).not.toContain("held6");
     term.resume();
     await until(() => out.includes("held6"));
+    expect(out).not.toContain("output dropped");
+    // 停住时攒得太多：丢最早的，写明丢了，从一行的开头接着
+    term.pause();
+    out = "";
+    term.write("yes 中文行 | head -n 600000; echo end$((4+4))\r");
+    await new Promise((r) => setTimeout(r, 5000));
+    expect(out).toBe("");
+    term.resume();
+    await until(() => out.includes("end8"));
+    expect(out).toStartWith("\x18\x1b[0m\x0f\r\n[jade: output dropped, the connection was too slow]\r\n中文行\r\n");
+    expect(out).not.toContain("\ufffd");
+    expect(out.length).toBeLessThan(4 * 1024 * 1024);
     term.write("exit 3\r");
     await until(() => code !== undefined);
     expect(code).toBe(3);

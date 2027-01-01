@@ -100,6 +100,16 @@ const FILL_MS = 30;
 /** 侧栏滑完后一次放回这么多段 */
 const RELEASE = 4;
 
+/** 空闲时做；没有 requestIdleCallback 的浏览器（Safari）过一会儿就做。返回取消 */
+const whenIdle = (fn: () => void): (() => void) => {
+  if (typeof requestIdleCallback === "function") {
+    const id = requestIdleCallback(fn);
+    return () => cancelIdleCallback(id);
+  }
+  const id = setTimeout(fn, FILL_MS);
+  return () => clearTimeout(id);
+};
+
 /** 这一项点开了没有：用户点过就照用户的，否则 fallback */
 function useOpen(id: () => string, fallback: () => boolean = () => false) {
   const o = useContext(Opened);
@@ -193,15 +203,15 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
           return;
         }
         const held = [...column.querySelectorAll(":scope > .still")];
-        let idle = 0;
+        let cancel: (() => void) | undefined;
         const release = () => {
           for (const el of held.splice(-RELEASE)) el.classList.remove("still");
           // 宽变了，放回来的段高度和记着的不一样
           toBottom();
-          if (held.length) idle = requestIdleCallback(release);
+          cancel = held.length ? whenIdle(release) : undefined;
         };
-        if (held.length) idle = requestIdleCallback(release);
-        onCleanup(() => idle && cancelIdleCallback(idle));
+        if (held.length) cancel = whenIdle(release);
+        onCleanup(() => cancel?.());
       },
       { defer: true },
     ),
@@ -243,7 +253,9 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
 
   /** 现在画最后几段。上回停在中间的要放回原处，一次画全 */
   const [fill, setFill] = createSignal<{ id: string; n: number }>({ id: "", n: 0 });
-  const filled = () => (fill().id === props.s.id ? fill().n : (places.get(props.s.id)?.stick ?? true) ? nextBatch(segs(), 0) : Infinity);
+  // 第一批只在换会话、第一页到了时算一次（on 里面不跟踪）：跟着正在生成的字重算的话，每来一段都重新计时，上面的一直补不上，画了的还会变少
+  const first = createMemo(on([() => props.s.id, () => props.s.loading, () => segs().length === 0], ([id]) => ((places.get(id)?.stick ?? true) ? nextBatch(segs(), 0) : Infinity)));
+  const filled = () => (fill().id === props.s.id ? fill().n : first());
   const keys = createMemo(() => {
     const k = [...drawn().keys()];
     return k.length > filled() ? k.slice(-filled()) : k;

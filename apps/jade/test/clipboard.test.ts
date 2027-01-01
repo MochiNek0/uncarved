@@ -22,7 +22,7 @@ afterAll(() => rm(dir, { recursive: true, force: true }));
 const env = (folder: string, more: Record<string, string> = {}) => ({ PATH: path.join(dir, folder), VTE_VERSION: "8000", WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":0", ...more });
 
 test.skipIf(process.platform === "win32")("the clipboard program fits the session, and is not used over ssh or outside Linux", () => {
-  expect(clipboardCommand(env("wl"), "linux")).toEqual([path.join(dir, "wl", "wl-copy")]);
+  expect(clipboardCommand(env("wl"), "linux")).toEqual([path.join(dir, "wl", "wl-copy"), "--type", "text/plain"]);
   expect(clipboardCommand(env("x"), "linux")).toEqual([path.join(dir, "x", "xclip"), "-selection", "clipboard"]);
   expect(clipboardCommand(env("wl", { WAYLAND_DISPLAY: "" }), "linux")).toBeUndefined();
   expect(clipboardCommand(env("wl", { SSH_CONNECTION: "a b c d" }), "linux")).toBeUndefined();
