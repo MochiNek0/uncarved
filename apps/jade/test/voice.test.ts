@@ -973,6 +973,12 @@ describe("the browser half", () => {
     const remote = v("zh-CN", false, true);
     expect(pickVoice([remote], "zh")).toBeUndefined();
     expect(pickVoice([remote, v("en-US", true), v("zh-TW", true), v("zh-CN", true)], "zh")).toEqual(v("zh-CN", true));
+    // Linux 的 Firefox：本机的 speech-dispatcher 也报 localService: false，普通话是 cmn，变体排在前面
+    const d = (name: string, lang: string) => ({ lang, localService: false, default: false, name, voiceURI: `urn:moz-tts:speechd:${encodeURIComponent(name)}?${lang}` });
+    const linux = [d("Chinese (Mandarin, latin as English)+Andy", "cmn"), d("Chinese (Mandarin, latin as Pinyin)", "cmn-LATN-PINYIN"), d("Chinese (Mandarin, latin as English)", "cmn"), d("English (Scotland)", "en-GB-SCOTLAND"), d("English (America)+Andy", "en-US"), d("English (America)", "en-US"), d("Japanese+Andy", "ja")];
+    expect(["zh", "en", "ja", "ko"].map((l) => pickVoice(linux, l)?.name)).toEqual(["Chinese (Mandarin, latin as English)", "English (America)", "Japanese+Andy", undefined]);
+    // 别的联网的声音照样不用
+    expect(pickVoice([{ lang: "zh-CN", localService: false, default: true, name: "Online", voiceURI: "Online (Natural)" }], "zh")).toBeUndefined();
     expect([langOf("你好 world"), langOf("こんにちは"), langOf("안녕"), langOf("hi")]).toEqual(["zh", "ja", "ko", "en"]);
   });
 });

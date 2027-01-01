@@ -25,6 +25,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "./vendor.ts";
+import { copyToClipboard, NOT_COPIED } from "./clipboard.ts";
 import { visibleWidth } from "./width.ts";
 import { mentionAt, mentionDir, mentionText, rankPaths } from "./mentions.ts";
 import { charWidth, edit, empty, layout, moveRow, offsetAt, printable, type EditState } from "./editor.ts";
@@ -764,6 +765,7 @@ export function tuiScreen(opts: TuiOptions): Screen {
   // 切到备用屏幕后光标还停在原来的位置（不少终端不会自动归位），Ink 从那里往下画第一帧会让屏幕滚动，
   // 之后每帧只重写变化的行，整个界面就错位了。所以先自己切过去、清屏、把光标移到左上角
   const commands = opts.commands;
+  const copy = (text: string, failed: () => void) => copyToClipboard(text, (s) => void stdout.write(s), failed);
   /** 接管终端、画界面。界面的内容都在 store 里，所以让出终端（suspend）之后可以再画一个新的 */
   const mount = () => {
     stdout.write("\x1b[?1049h\x1b[2J\x1b[H");
@@ -771,7 +773,7 @@ export function tuiScreen(opts: TuiOptions): Screen {
     const mounted = render(
       h(App, {
         store,
-        copy: (text: string) => void stdout.write(osc52(text)),
+        copy,
         version: opts.version,
         commands: typeof commands === "function" ? commands : () => commands,
         handlers: opts.handlers,
@@ -926,7 +928,7 @@ export function tuiScreen(opts: TuiOptions): Screen {
       },
       hint: (text) => store.update({ hint: text ? text.replace(/\r\n?/g, "\n") : undefined }),
     },
-    copy: (text) => void stdout.write(osc52(text)),
+    copy,
     suspend<T>(fn: () => T | Promise<T>): Promise<T> {
       const run = yielding.then(async () => {
         if (closed) return fn();
@@ -1024,6 +1026,8 @@ const DRAG = 32;
 const MOVE = 35;
 /** "已复制"的提示显示多久 */
 const COPIED_MS = 2000;
+/** 没复制成的提示长，要照着做：多留一会儿 */
+const NOT_COPIED_MS = 8000;
 
 // ---------- 选中文字 ----------
 
@@ -1108,9 +1112,6 @@ export function selectedText(s: Selection, row: (i: number) => string | undefine
   return lines.map((l) => l.trimEnd()).join("\n");
 }
 
-/** OSC 52：让终端把文字放进系统剪贴板（Windows Terminal、iTerm2、kitty、WezTerm 等支持） */
-const osc52 = (text: string) => `\x1b]52;c;${Buffer.from(text, "utf8").toString("base64")}\x07`;
-
 /**
  * 输入框和对话框用：有选中的文字时 Ctrl+C 只取消选中（很多人选完习惯按 Ctrl+C 复制），
  * 不中断模型、不清空输入、不取消对话框
@@ -1155,8 +1156,8 @@ function App({
   draft,
 }: {
   store: Store;
-  /** 把选中的文字放进剪贴板 */
-  copy(text: string): void;
+  /** 把选中的文字放进剪贴板；同 Screen.copy */
+  copy(text: string, failed: () => void): boolean;
   version: string;
   commands: () => CommandInfo[];
   handlers: TuiHandlers;
@@ -1275,10 +1276,13 @@ function App({
   const hovering = useRef(false);
   const copySelection = (s: Selection) => copyText(selectedText(s, (i) => rowAt(i + front)));
   const copyText = (text: string) => {
-    copy(text);
-    clearTimeout(copiedTimer.current);
-    setCopied(`Copied ${[...text].length} characters to the clipboard`);
-    copiedTimer.current = setTimeout(() => setCopied(undefined), COPIED_MS);
+    const flash = (message: string) => {
+      clearTimeout(copiedTimer.current);
+      setCopied(message);
+      copiedTimer.current = setTimeout(() => setCopied(undefined), message === NOT_COPIED ? NOT_COPIED_MS : COPIED_MS);
+    };
+    const ok = copy(text, () => flash(NOT_COPIED));
+    flash(ok ? `Copied ${[...text].length} characters to the clipboard` : NOT_COPIED);
   };
 
   // 窗口停止缩放后和按 Ctrl+L 时整帧重画一次（见 Store.repaint）。

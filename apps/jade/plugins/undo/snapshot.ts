@@ -510,8 +510,10 @@ const GIT_TIMEOUT_MS = 5 * 60_000;
 const QUIET = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
 
 function git(args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv; input?: string }): Promise<string> {
+  // LC_ALL：unindexed 按英文认 git 的报错；中文等系统上 git 会翻译，认不出来就会把原有的文件当成新建的删掉
+  const env = { ...(opts.env ?? process.env), LC_ALL: "C" };
   return new Promise((resolve, reject) => {
-    const child = execFile("git", [...QUIET, ...args], { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, windowsHide: true }, (err, stdout, stderr) =>
+    const child = execFile("git", [...QUIET, ...args], { cwd: opts.cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, windowsHide: true }, (err, stdout, stderr) =>
       err ? reject(Object.assign(err, { stderr: String(stderr ?? "") })) : resolve(stdout),
     );
     if (opts.input !== undefined) child.stdin?.end(opts.input);

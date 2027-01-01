@@ -44,11 +44,24 @@ export function langOf(text: string): "zh" | "ja" | "ko" | "en" {
   return /\p{Script=Han}/u.test(text) ? "zh" : "en";
 }
 
+/**
+ * Linux 上 Firefox 的声音来自本机的 speech-dispatcher，却都报 localService: false（只有叫 default 的不是）：按 voiceURI 认。
+ * 一个声音有上百个变体，名字是"声音+变体"（"English (America)+Andy"），次序不定
+ */
+const SPEECHD = /^urn:moz-tts:speechd:/i;
+
 /** 只用本机的声音：联网的（localService 是 false）会把回复发给别人的服务器。没有合适的时是 undefined */
-export function pickVoice<V extends { lang: string; localService: boolean; default: boolean }>(voices: readonly V[], lang: string): V | undefined {
-  const fit = voices.filter((v) => v.localService && v.lang.toLowerCase().replace("_", "-").split("-")[0] === lang);
+export function pickVoice<V extends { lang: string; localService: boolean; default: boolean; name?: string; voiceURI?: string }>(voices: readonly V[], lang: string): V | undefined {
+  const speechd = (v: V) => SPEECHD.test(v.voiceURI ?? "");
+  // espeak（Linux）的普通话是 cmn，不是 zh
+  const codes = lang === "zh" ? ["zh", "cmn"] : [lang];
+  const fit = voices.filter((v) => (v.localService || speechd(v)) && codes.includes(v.lang.toLowerCase().split(/[-_]/)[0]!));
   // 中文优先普通话
-  return fit.find((v) => v.default) ?? fit.find((v) => /^zh[-_](cn|hans)/i.test(v.lang)) ?? fit[0];
+  const usual = fit.find((v) => v.default) ?? fit.find((v) => /^zh[-_](cn|hans)/i.test(v.lang));
+  if (usual) return usual;
+  // speech-dispatcher 的：不要变体，优先通用的那个（不然可能挑到苏格兰口音、拼音输入的）
+  const plain = fit.filter((v) => !(speechd(v) && v.name?.includes("+")));
+  return plain.find((v) => speechd(v) && /^(cmn|en[-_]us)$/i.test(v.lang)) ?? plain[0] ?? fit[0];
 }
 
 const loudness = (x: Float32Array) => Math.sqrt(x.reduce((sum, v) => sum + v * v, 0) / (x.length || 1));

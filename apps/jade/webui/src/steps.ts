@@ -135,3 +135,24 @@ export function doing(s: { busy?: string; attention: boolean; live: readonly { k
   // 发出请求、回复还没开始，或者在跑命令、插件的事
   return "waiting";
 }
+
+/**
+ * 很长的会话从最后往上一批一批地画（Conversation.tsx）。
+ * 一批最多这么多段、大约这么多字：段有长有短，只数段的话，都是长回复时一批就要排几百毫秒
+ */
+const BATCH = 40;
+const BATCH_CHARS = 8000;
+/** 一段再短也占一两行：当作这么多字 */
+const SEGMENT_CHARS = 100;
+
+/** 已经画了最后 n 段，再补一批以后是几段 */
+export function nextBatch(segs: readonly Segment[], n: number): number {
+  let chars = 0;
+  const end = Math.min(segs.length, n + BATCH);
+  while (n < end && chars < BATCH_CHARS) {
+    const g = segs[segs.length - 1 - n++]!;
+    // 收起的一组只有一行摘要
+    chars += SEGMENT_CHARS + ("item" in g && (g.item.kind === "assistant" || g.item.kind === "user") ? g.item.text.length : 0);
+  }
+  return n;
+}

@@ -98,6 +98,14 @@ export const HOST_ZH: Readonly<Record<string, string>> = {
   "Yes, remove it": "删除",
   "What should jade remember?": "要 jade 记住什么？",
   "e.g. Reply in Chinese; run tests with bun test": "例如：用中文回复；用 bun test 跑测试",
+  // 对话里的事件行、状态栏
+  "[withdrawn: the model will not see this message]": "[已撤回：模型不会看到这条消息]",
+  "[compacted {0} messages, ~{1} tokens before]": "[压缩了 {0} 条消息，压缩前约 {1} token]",
+  "[cleared old tool output, ~{0} tokens]": "[清理了旧的工具输出，约 {0} token]",
+  "[attached {0}]": "[已附上 {0}]",
+  "[@{0} not attached: {1}]": "[@{0} 没有附上：{1}]",
+  "compacts at {0}": "到 {0} 时压缩",
+  "retrying in {0}": "{0} 后重试",
 };
 
 /** text 的译文：先整句查，再查带 {0} 的（会变的部分原样放回译文）；表里没有时是 text 本身 */
@@ -115,6 +123,14 @@ export function translate(table: Readonly<Record<string, string>>, text: string)
 
 /** 按界面语言显示的一句话 */
 export const hostText = (text: string): string => (locale() === "zh" ? translate(HOST_ZH, text) : text);
+
+/** 事件行：字符串、带样式的一段、或者它们的数组，一段一段地译，样式不变 */
+export function hostLine(t: Text): Text {
+  if (typeof t === "string") return hostText(t);
+  if (Array.isArray(t)) return (t as readonly Text[]).map(hostLine);
+  const span = t as Exclude<Text, string | readonly Text[]>;
+  return { ...span, text: hostText(span.text) };
+}
 
 /** 选项是用户自己的内容的（会话的标题、发过的消息、记忆）：只有这几个固定的选项是 jade 的话，别的不译（消息 "No" 不是"不"） */
 const OWN_OPTIONS: Readonly<Record<string, readonly string[]>> = {

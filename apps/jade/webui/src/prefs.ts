@@ -212,3 +212,6 @@ export const visible = createRoot(() => {
   globalThis.document?.addEventListener?.("visibilitychange", () => setIs(now()));
   return is;
 });
+
+/** 浏览器的引擎是 WebKit：Chrome、Edge 的 UA 里也有 AppleWebKit，但都带 Chrome；iPhone、iPad 上的（CriOS、EdgiOS）不带，引擎就是 WebKit */
+export const isWebKit = (ua: string): boolean => /AppleWebKit/.test(ua) && !/Chrom(e|ium)/.test(ua);

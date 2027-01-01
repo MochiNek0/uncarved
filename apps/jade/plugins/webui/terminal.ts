@@ -1,4 +1,4 @@
-// 终端：jade --web 的进程里用 node-pty 起伪终端（Windows 上是 ConPTY），经 /ws/term 接到界面现有的终端接口（web.md 4.6）。
+// 终端：jade --web 的进程里用 node-pty 起伪终端（Windows 上是 ConPTY；macOS、Linux 上用 Bun 跑时是 Bun 自己的），经 /ws/term 接到界面现有的终端接口（web.md 4.6）。
 // 照 dsh 的做法：node-pty 放在 optionalDependencies 里、按需加载；装不上时 shells() 返回空，界面不显示"新建终端"，别的照常。
 
 import { existsSync, statSync } from "node:fs";
@@ -40,9 +40,11 @@ interface PtyModule {
 const require = createRequire(import.meta.url);
 let ptyModule: PtyModule | null | undefined;
 
-/** 按需加载 node-pty；没装、原生模块起不来时返回 null */
+/** Bun 自己的伪终端，或者按需加载 node-pty；没装、原生模块起不来时返回 null */
 function loadPty(): PtyModule | null {
   if (ptyModule !== undefined) return ptyModule;
+  ptyModule = bunPty();
+  if (ptyModule) return ptyModule;
   try {
     const mod = require("node-pty") as Partial<PtyModule> & { default?: Partial<PtyModule> };
     const api = mod.spawn ? mod : mod.default;
@@ -51,6 +53,113 @@ function loadPty(): PtyModule | null {
     ptyModule = null;
   }
   return ptyModule;
+}
+
+/** Bun.spawn 的 terminal 选项里这里用到的部分（用 Node 编译，没有 Bun 的类型） */
+interface BunPty {
+  Terminal?: unknown;
+  spawn(
+    cmd: string[],
+    options: {
+      cwd: string;
+      env: Record<string, string | undefined>;
+      terminal: { name: string; cols: number; rows: number; data(t: unknown, d: Uint8Array): void; exit(): void };
+    },
+  ): {
+    terminal: { write(data: string): void; resize(cols: number, rows: number): void; close(): void };
+    exited: Promise<number>;
+    kill(signal?: string): void;
+  };
+}
+
+/** 停住时最多攒这么多输出，再多就丢最早的 */
+const HELD_BYTES = 4 * 1024 * 1024;
+/** 丢了的地方写上这一行：先中止停在一半的转义序列（CAN），颜色、字符集还原 */
+const DROPPED = Buffer.from("\x18\x1b[0m\x0f\r\n[jade: output dropped, the connection was too slow]\r\n");
+
+/** 前面的丢了，从哪里接着显示：下一行开头，或者下一个转义序列；都没有时从一个完整的字开始 */
+function cleanStart(b: Buffer): Buffer {
+  for (let i = 0; i < b.length; i++) {
+    if (b[i] === 0x0a) return b.subarray(i + 1);
+    if (b[i] === 0x1b) return b.subarray(i);
+  }
+  let i = 0;
+  while (i < b.length && (b[i]! & 0xc0) === 0x80) i++;
+  return b.subarray(i);
+}
+/** shell 退出后等剩下的输出这么久 */
+const DRAIN_MS = 200;
+
+/** Bun 自己的伪终端，接口同 node-pty。Bun 下 node-pty（Unix）刚起来就把 pty 关了，shell 收到 SIGHUP 退出 */
+function bunPty(): PtyModule | undefined {
+  const bun = (globalThis as { Bun?: BunPty }).Bun;
+  if (process.platform === "win32" || typeof bun?.Terminal !== "function") return undefined;
+  return {
+    spawn(file, args, { name = "xterm-256color", cols, rows, cwd, env }) {
+      let onData: ((d: Buffer) => void) | undefined;
+      let onExit: ((e: { exitCode: number }) => void) | undefined;
+      // Bun 的终端不能停下不读：停住时先攒着；攒太多就丢最早的，免得刷屏的程序把内存占满
+      let paused = false;
+      let held: Buffer[] = [];
+      let size = 0;
+      let dropped = false;
+      const flush = () => {
+        const all = held;
+        if (dropped && all[0]) all.splice(0, 1, DROPPED, cleanStart(all[0]));
+        held = [];
+        size = 0;
+        dropped = false;
+        for (const d of all) onData?.(d);
+      };
+      let ended!: () => void;
+      const eof = new Promise<void>((r) => (ended = r));
+      const child = bun.spawn([file, ...args], {
+        cwd,
+        env,
+        terminal: {
+          name,
+          cols,
+          rows,
+          data(_, d) {
+            const b = Buffer.from(d);
+            if (!paused && onData) return onData(b);
+            held.push(b);
+            size += b.length;
+            while (size > HELD_BYTES && held.length > 1) {
+              size -= held.shift()!.length;
+              dropped = true;
+            }
+          },
+          exit: () => ended(),
+        },
+      });
+      void child.exited.then(async (exitCode) => {
+        await Promise.race([eof, new Promise((r) => setTimeout(r, DRAIN_MS))]);
+        flush();
+        onExit?.({ exitCode });
+        child.terminal.close();
+      });
+      return {
+        onData(cb) {
+          onData = cb;
+          if (!paused) flush();
+          return { dispose: () => void (onData = undefined) };
+        },
+        onExit(cb) {
+          onExit = cb;
+          return { dispose: () => void (onExit = undefined) };
+        },
+        write: (data) => child.terminal.write(data),
+        resize: (c, r) => child.terminal.resize(c, r),
+        kill: (signal = "SIGHUP") => child.kill(signal),
+        pause: () => void (paused = true),
+        resume() {
+          paused = false;
+          flush();
+        },
+      };
+    },
+  };
 }
 
 /** PATH 里的目录；Windows 上一项可能整个加了引号（"C:\Program Files\x"），去掉 */

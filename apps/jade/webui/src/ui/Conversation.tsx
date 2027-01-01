@@ -7,16 +7,16 @@ import { createContext, createEffect, createMemo, createSignal, For, Index, type
 import { createStore } from "solid-js/store";
 import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
-import { hostText } from "../host-text.ts";
+import { hostLine } from "../host-text.ts";
 import { runTime } from "../format.ts";
 import { mathVersion, newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import { fileExists, linkPath, type PanelHost } from "../panel.ts";
 import { Pacer } from "../pace.ts";
 import { patchNodes } from "../patch.ts";
-import { reducedMotion, visible } from "../prefs.ts";
+import { isWebKit, reducedMotion, visible } from "../prefs.ts";
 import { type CardBlock, type Item, liveOf } from "../protocol.ts";
 import { resolveText, slots } from "../slots.ts";
-import { answersOf, doing, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../steps.ts";
+import { answersOf, doing, nextBatch, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { splitFiles } from "../uploads.ts";
 import { Blocks, Files } from "./Blocks.tsx";
@@ -94,11 +94,21 @@ const Opened = createContext<{ get: (id: string) => boolean | undefined; set: (i
 const [openedIn, setOpenedIn] = createStore<Record<string, Record<string, boolean>>>({});
 const places = new Map<string, { top: number; stick: boolean }>();
 
-/** 换到很长的会话：先画最后这么多段，画出来以后再一批一批往上补，不等几百条全排好版 */
-const FIRST = 30;
-const BATCH = 40;
+/** 换到很长的会话：先画最后一批（steps.ts 的 nextBatch），画出来以后再一批一批往上补，不等几百条全排好版 */
 /** 两批之间让出来的时间：这期间画面、按键照常 */
 const FILL_MS = 30;
+/** 侧栏滑完后一次放回这么多段 */
+const RELEASE = 4;
+
+/** 空闲时做；没有 requestIdleCallback 的浏览器（Safari）过一会儿就做。返回取消 */
+const whenIdle = (fn: () => void): (() => void) => {
+  if (typeof requestIdleCallback === "function") {
+    const id = requestIdleCallback(fn);
+    return () => cancelIdleCallback(id);
+  }
+  const id = setTimeout(fn, FILL_MS);
+  return () => clearTimeout(id);
+};
 
 /** 这一项点开了没有：用户点过就照用户的，否则 fallback */
 function useOpen(id: () => string, fallback: () => boolean = () => false) {
@@ -109,7 +119,7 @@ function useOpen(id: () => string, fallback: () => boolean = () => false) {
 /** 流式输出又画了一些：在底部时跟着滚。now：不等下一帧，马上滚 */
 const Follow = createContext<(now?: boolean) => void>(() => {});
 
-export function Conversation(props: { app: App; s: SessionState; files?: Pick<PanelHost, "listDir"> | undefined }) {
+export function Conversation(props: { app: App; s: SessionState; files?: Pick<PanelHost, "listDir"> | undefined; sliding?: boolean }) {
   let box!: HTMLDivElement;
   let stick = true;
   let lastTop = 0;
@@ -161,9 +171,10 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     ro.observe(box);
     onCleanup(() => ro.disconnect());
   });
-  // 离得远的段标上 far：侧栏、右栏滑动时它们不排版、不画（styles.css 的 .sliding），对话很长时少掉帧
+  // 离得远的段标上 far：侧栏、右栏滑动时它们不排版、不画（加上 still，见 styles.css），对话很长时少掉帧
+  // WebKit（Linux、macOS 的桌面版，Safari）除外：那里 content-visibility 开、关各要卡一下，对话越长越久（几百段时半秒），比照常排版慢得多
   onMount(() => {
-    if (typeof IntersectionObserver === "undefined") return;
+    if (typeof IntersectionObserver === "undefined" || isWebKit(navigator.userAgent)) return;
     const io = new IntersectionObserver(
       (es) => {
         for (const e of es) e.target.classList.toggle("far", !e.isIntersecting);
@@ -181,6 +192,30 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     mo.observe(column, { childList: true });
     onCleanup(() => (io.disconnect(), mo.disconnect()));
   });
+  // 滑完了趁空闲一次放回几段：几百段一起放回来，那一帧要一百多毫秒（慢的机器上三四百）
+  createEffect(
+    on(
+      () => props.sliding,
+      (sliding) => {
+        const column = box.firstElementChild!;
+        if (sliding) {
+          for (const el of column.querySelectorAll(":scope > .far")) el.classList.add("still");
+          return;
+        }
+        const held = [...column.querySelectorAll(":scope > .still")];
+        let cancel: (() => void) | undefined;
+        const release = () => {
+          for (const el of held.splice(-RELEASE)) el.classList.remove("still");
+          // 宽变了，放回来的段高度和记着的不一样
+          toBottom();
+          cancel = held.length ? whenIdle(release) : undefined;
+        };
+        if (held.length) cancel = whenIdle(release);
+        onCleanup(() => cancel?.());
+      },
+      { defer: true },
+    ),
+  );
   // 新的项、流式输出开始和结束、进度：在底部时跟着滚；流式输出的文字画上去时由 StreamingMarkdown 叫
   // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
   createEffect(on(() => [props.s.items.at(-1)?.id, props.s.live.length, props.s.sending?.item.id, Object.keys(props.s.progress).length, props.s.id], () => follow()));
@@ -218,7 +253,9 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
 
   /** 现在画最后几段。上回停在中间的要放回原处，一次画全 */
   const [fill, setFill] = createSignal<{ id: string; n: number }>({ id: "", n: 0 });
-  const filled = () => (fill().id === props.s.id ? fill().n : (places.get(props.s.id)?.stick ?? true) ? FIRST : Infinity);
+  // 第一批只在换会话、第一页到了时算一次（on 里面不跟踪）：跟着正在生成的字重算的话，每来一段都重新计时，上面的一直补不上，画了的还会变少
+  const first = createMemo(on([() => props.s.id, () => props.s.loading, () => segs().length === 0], ([id]) => ((places.get(id)?.stick ?? true) ? nextBatch(segs(), 0) : Infinity)));
+  const filled = () => (fill().id === props.s.id ? fill().n : first());
   const keys = createMemo(() => {
     const k = [...drawn().keys()];
     return k.length > filled() ? k.slice(-filled()) : k;
@@ -236,7 +273,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
         const top = box.scrollTop;
         // 同 earlier：位置自己补
         box.style.overflowAnchor = "none";
-        setFill({ id, n: n + BATCH });
+        setFill({ id, n: nextBatch(segs(), n) });
         if (stick) toBottom();
         else {
           box.scrollTop = top + box.scrollHeight - height;
@@ -952,7 +989,7 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
           <I.event />
         </span>
         <span class="call">
-          <Txt t={typeof props.item.line === "string" ? hostText(props.item.line) : props.item.line} />
+          <Txt t={hostLine(props.item.line)} />
         </span>
       </div>
       <Show when={open()}>

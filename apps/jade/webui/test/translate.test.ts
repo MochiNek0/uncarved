@@ -7,7 +7,7 @@ import { MODELS_ZH, modelsError } from "../../plugins/models/zh.ts";
 import { DESCRIPTIONS } from "../../plugins/modes/index.ts";
 import { SCHEDULE_ZH, scheduleError } from "../../plugins/schedule/zh.ts";
 import { settingField, settingText, SETTINGS_ZH } from "../../plugins/settings/zh.ts";
-import { HOST_ZH, hostDetail, hostText, optionText, translate } from "../src/host-text.ts";
+import { HOST_ZH, hostDetail, hostLine, hostText, optionText, translate } from "../src/host-text.ts";
 import { prefs } from "../src/prefs.ts";
 
 const was = prefs.language();
@@ -64,6 +64,20 @@ describe("Chinese for text jade sends", () => {
     prefs.setLanguage("en");
     expect(hostText("Allow bash?")).toBe("Allow bash?");
     expect(modelsError("en", "a base URL is required")).toBe("a base URL is required");
+  });
+
+  test("event lines keep their style; each styled part is translated on its own", () => {
+    prefs.setLanguage("zh");
+    expect(hostLine({ text: "[withdrawn: the model will not see this message]", style: "dim" })).toEqual({ text: "[已撤回：模型不会看到这条消息]", style: "dim" });
+    expect(hostLine([{ text: "[@a.txt not attached: too large]", style: "warn" }, "\n", { text: "[attached @b.txt, @c.txt]", style: "dim" }])).toEqual([
+      { text: "[@a.txt 没有附上：too large]", style: "warn" },
+      "\n",
+      { text: "[已附上 @b.txt, @c.txt]", style: "dim" },
+    ]);
+    expect(hostLine({ text: "[compacted 12 messages, ~34000 tokens before]", style: "dim" })).toEqual({ text: "[压缩了 12 条消息，压缩前约 34000 token]", style: "dim" });
+    expect(hostText("compacts at 120k")).toBe("到 120k 时压缩");
+    prefs.setLanguage("en");
+    expect(hostLine({ text: "[attached @b.txt]", style: "dim" })).toEqual({ text: "[attached @b.txt]", style: "dim" });
   });
 
   test("the user's own titles, messages and memories in a list of options are not translated", () => {

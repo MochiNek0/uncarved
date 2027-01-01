@@ -1,7 +1,7 @@
 // 窗口的设置以 jade 那边记的为准（prefs.ts 的 sync，web.tsx 启动时接上 $JADE_HOME/state/web.json）
 
 import { afterAll, expect, test } from "bun:test";
-import { prefs } from "../src/prefs.ts";
+import { isWebKit, prefs } from "../src/prefs.ts";
 
 afterAll(() => {
   prefs.sync({}, () => {});
@@ -90,4 +90,13 @@ test("site storage is blocked (reading localStorage throws): settings still work
     if (had) Object.defineProperty(globalThis, "localStorage", had);
     else delete (globalThis as { localStorage?: unknown }).localStorage;
   }
+});
+
+test("WebKit is told apart from Chrome and Edge, whose user agents name AppleWebKit too", () => {
+  expect(isWebKit("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")).toBe(true);
+  expect(isWebKit("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)")).toBe(true);
+  expect(isWebKit("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")).toBe(false);
+  expect(isWebKit("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0")).toBe(false);
+  expect(isWebKit("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 EdgiOS/143.0.0.0 Mobile/15E148 Safari/605.1.15")).toBe(true);
+  expect(isWebKit("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")).toBe(false);
 });

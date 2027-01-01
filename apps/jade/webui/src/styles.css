@@ -590,11 +590,11 @@ header.title .back {
 
 /* 对话和右边"我发过的"那一列 */
 /* 离看着的地方远的段（Conversation.tsx）：侧栏、右栏滑动的那一下不排版、不画，高度用上回量到的。
-   只在滑动时：一直这样的话滚动时要现排，慢的机器上滚动反而不顺 */
+   只在滑动时（滑完一批一批放回来）：一直这样的话滚动时要现排，慢的机器上滚动反而不顺 */
 .column > * {
   contain-intrinsic-size: auto 120px;
 }
-.shell.sliding .column > .far {
+.column > .still {
   content-visibility: auto;
 }
 /* 对话那一块：盖着插件的页时藏起来，不拆也不丢排版（display: none 回来时要全部重排） */
@@ -997,6 +997,21 @@ header.title .back {
   50% {
     opacity: 0.25;
     transform: scale(0.75);
+  }
+}
+/* WebKit（Linux、macOS 的桌面版，Safari）：变透明、缩放的动画要给点单独一层，字一直在加时每帧跟着重新合成，明显掉帧。换成只变颜色 */
+@media (prefers-reduced-motion: no-preference) {
+  .webkit .md.streaming > :last-child::after {
+    animation: caret-blink-flat 1s steps(1) infinite;
+  }
+}
+@keyframes caret-blink-flat {
+  0%,
+  100% {
+    background-color: var(--fg);
+  }
+  50% {
+    background-color: color-mix(in srgb, var(--fg) 25%, transparent);
   }
 }
 /* 跑工具：一条短轨道里一小段来回扫（不确定进度的进度条） */
